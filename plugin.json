@@ -1,11 +1,11 @@
 {
   "name": "codex-as-subagent",
   "displayName": "Codex as Subagent",
-  "version": "0.1.0",
-  "description": "Explicitly invoke /codex-subagent on demand to use local OpenAI Codex CLI (gpt-6.2-sol / gpt-6.1-sol) as an adversarial critic, code reviewer, or spec-driven implementer—zero scripts, zero MCP, zero always-on rules.",
+  "version": "0.2.0",
+  "description": "Run named, multi-turn Codex threads in parallel directly through the local Codex CLI with zero bridge-LLM overhead and deterministic sandbox guardrails. Watch live progress and send direct follow-ups in Antigravity Desktop's native Codex sidecar pane.",
   "suggestedPrompts": [
     "/codex-subagent 开启本次对话的双模型协作模式",
-    "/codex-subagent 对我刚才这个设计方案做一次无情挑刺，别顺着我说",
+    "/codex-subagent 起一个 Codex 架构师，和我一起讨论这个问题的工程方案",
     "/codex-subagent review 当前未提交的改动，重点查边界条件和潜在 bug"
   ],
   "author": {
