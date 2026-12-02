@@ -1224,6 +1224,26 @@ test("renders LaTeX inline and display math via vendored KaTeX, preserves pipes 
   assert.doesNotMatch(html, /<a\b|href=/i);
 });
 
+test("assigns proportional column width hints so prose tables are not crushed by long code paths", () => {
+  const { renderMarkdown } = runInNewContext(appSource + "\n({ renderMarkdown })", { URL });
+  const proseTable = renderMarkdown([
+    "| 带去的例子 | 请法务和业务确认的问题 | 答案怎样改变工程方案 |",
+    "| --- | --- | --- |",
+    "| 源码包含 `sgl-kernel/klx_overlay/third_party/cutlass/python/CuTeDSL/EULA.txt:17` | 客户条款是否要求公开发布这些文件并且同步提供完整验证流程？ | 如果必须剥离则从公开仓库移除并改成独立安装包。 |",
+  ].join("\n"));
+  assert.match(proseTable, /<th class="align-left" data-col="wide">带去的例子<\/th>/);
+  assert.match(proseTable, /<th class="align-left" data-col="wide">请法务和业务确认的问题<\/th>/);
+  assert.match(proseTable, /<th class="align-left" data-col="wide">答案怎样改变工程方案<\/th>/);
+
+  const metricTable = renderMarkdown([
+    "| 指标 | 定义与读法 |",
+    "| --- | --- |",
+    "| Relative L2 ↓ | 同时报告参考范数、绝对 RMSE，以及近零参考下预先约定的绝对容差。 |",
+  ].join("\n"));
+  assert.match(metricTable, /<th class="align-left">指标<\/th>/);
+  assert.match(metricTable, /<th class="align-left" data-col="wide">定义与读法<\/th>/);
+});
+
 test("registers vendored KaTeX CSS, JS, and woff2 font asset routes", () => {
   const pages = new Map();
   class MockResponse {

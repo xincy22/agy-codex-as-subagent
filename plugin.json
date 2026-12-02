@@ -1,7 +1,7 @@
 {
   "name": "codex-as-subagent",
   "displayName": "Codex as Subagent",
-  "version": "0.2.0",
+  "version": "0.2.1-alpha",
   "description": "Run named, multi-turn Codex threads in parallel directly through the local Codex CLI with zero bridge-LLM overhead and deterministic sandbox guardrails. Watch live progress and send direct follow-ups in Antigravity Desktop's native Codex sidecar pane.",
   "suggestedPrompts": [
     "/codex-subagent 开启本次对话的双模型协作模式",

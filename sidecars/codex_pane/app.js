@@ -360,15 +360,29 @@ function renderBlocks(lines, depth) {
     } else {
       const alignment = tableAlignment(lines, index);
       if (alignment) {
-        const row = (cells, tag) => "<tr>" + alignment.map((align, column) =>
-          "<" + tag + ' class="align-' + align + '">' + renderInline(cells[column] ?? "") + "</" + tag + ">"
-        ).join("") + "</tr>";
-        const head = row(tableCells(line), "th");
-        const rows = [];
+        const headCells = tableCells(line);
+        const bodyRows = [];
         index += 2;
         while (index < lines.length && lines[index].includes("|") && lines[index].trim()) {
-          rows.push(row(tableCells(lines[index++]), "td"));
+          bodyRows.push(tableCells(lines[index++]));
         }
+        const visualWidth = (cell) => {
+          const plain = (cell ?? "").replace(/\[([^\]]+)\]\([^)]+\)/g, "$1").replace(/[`*_~]/g, "").trim();
+          let width = 0;
+          for (const ch of plain) width += /[\u2e80-\uffff]/.test(ch) ? 2 : 1;
+          return width;
+        };
+        const colSizes = alignment.map((_, column) => {
+          let max = visualWidth(headCells[column]);
+          for (const bodyCells of bodyRows) max = Math.max(max, visualWidth(bodyCells[column]));
+          return max >= 44 ? "wide" : max >= 20 ? "medium" : "";
+        });
+        const row = (cells, tag) => "<tr>" + alignment.map((align, column) => {
+          const colAttr = tag === "th" && colSizes[column] ? ' data-col="' + colSizes[column] + '"' : "";
+          return "<" + tag + ' class="align-' + align + '"' + colAttr + ">" + renderInline(cells[column] ?? "") + "</" + tag + ">";
+        }).join("") + "</tr>";
+        const head = row(headCells, "th");
+        const rows = bodyRows.map((bodyCells) => row(bodyCells, "td"));
         blocks.push('<div class="table-scroll" tabindex="0"><table><thead>' + head + "</thead><tbody>" +
           rows.join("") + "</tbody></table></div>");
       } else {

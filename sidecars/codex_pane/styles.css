@@ -642,7 +642,7 @@ table {
 }
 
 th, td {
-  min-width: 5ch;
+  min-width: 72px;
   padding: 8px 12px;
   border-bottom: 1px solid var(--pane-line);
   text-align: start;
@@ -652,7 +652,16 @@ th, td {
 }
 
 th:first-child, td:first-child {
-  min-width: 9ch;
+  min-width: 88px;
+}
+
+th[data-col="medium"] { min-width: 124px; }
+th[data-col="wide"] { min-width: 176px; }
+
+table code,
+table a {
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 tbody tr:last-child td { border-bottom: 0; }
