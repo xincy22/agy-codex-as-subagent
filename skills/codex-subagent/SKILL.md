@@ -2,160 +2,118 @@
 name: codex-subagent
 description: >-
   Explicitly triggered via `/codex-subagent` (or when the user directly asks
-  to use Codex) to delegate adversarial design critique, independent diff
-  review, or well-scoped implementation to the local OpenAI Codex CLI
-  (`gpt-6.2-sol` by default), or to enable dual-model collaboration for the
-  current conversation only. NEVER activate unprompted when the user has not
-  mentioned Codex or `/codex-subagent`.
+  to use or discuss with Codex) to run and reuse named, multi-turn Codex
+  threads backed directly by the local OpenAI Codex CLI (`gpt-6.2-sol` by
+  default) via `run_command` and `codex-runner.mjs`—no extra bridge LLM
+  subagent needed—or to enable dual-model collaboration for the current
+  conversation only. NEVER activate unprompted when the user has not mentioned
+  Codex or `/codex-subagent`.
 ---
 
-# Codex Subagent Runbook (`/codex-subagent`)
+# Codex Direct Runner (`/codex-subagent`)
 
-Delegate bounded tasks to the local `codex` CLI (`codex-cli >= 0.172.0` on `PATH`) without any wrapper scripts, MCP servers, or always-on global rules.
+Talk directly to the local OpenAI Codex CLI (`codex-cli >= 0.172.0`, Node.js `>= 20`) through the bundled `codex-runner.mjs` script via `run_command`—with zero extra bridge-LLM latency or token overhead, durable per-thread session resume, parallel background execution, and deterministic sandbox guardrails. Adapt your prompts naturally to the task; don't force rigid templates.
 
-## Activation Modes
+## Activation Discipline
 
-1. **Session Collaboration Mode** (when the user types `/codex-subagent` by itself or asks to turn on Codex collaboration for this chat):
-   - Stay active **only for the current conversation** (other conversations remain unaffected).
-   - Acknowledge briefly in 1–2 lines that Codex collaboration is active for this conversation, then follow these checkpoints:
-     - **Adversarial critique (`critic`)**: before locking in a major architecture/design choice, offer or run a read-only Codex critique to counter sycophancy.
-     - **Independent review (`review`)**: after substantial or edge-case-heavy edits, run `codex exec review` before declaring completion.
-     - **Spec-driven implementation (`work`)**: align requirements, non-goals, file scope, and verification commands with the user first, then delegate execution to Codex.
-     - **Skip trivial work**: handle simple Q&A and tiny 1–2 line edits yourself without burning Codex time/quota.
-2. **One-Shot Invocation** (when the user writes `/codex-subagent <specific request>`):
-   - Execute the requested `critic` / `review` / `work` / `resume` task immediately without turning on ongoing checkpoints unless asked.
+- **Never activate unprompted** in ordinary conversations where the user did not mention Codex or `/codex-subagent`.
+- **Session Collaboration Mode** (`/codex-subagent` by itself or "开启本次对话的双模型协作"): stay active **only for this conversation**, acknowledge briefly in 1–2 lines, and bring Codex in for non-trivial design discussion, critique, diff review, or bounded implementation (skip trivial Q&A / tiny edits).
+- **Prefer Codex directly once activated**: while `/codex-subagent` is active in this conversation, default to running Codex via `codex-runner.mjs` for delegated engineering research, review, or implementation rather than silently falling back to built-in Gemini subagents (`research` / `self`). If a task genuinely calls for a specialized built-in subagent (e.g. `browser` for live web UI, `image-generator` for images, or Codex is unavailable), briefly tell the user why instead of switching silently.
+- **One-Shot Invocation** (`/codex-subagent <request>`): handle that request with Codex directly without turning on ongoing checkpoints unless asked.
 
-## Defaults & Model Selection
+## Core Rules
 
-- **Default model**: `gpt-6.2-sol` with `model_reasoning_effort=high`.
-- **Alternatives**:
-  - `-m gpt-6.1-sol`: use if the user asks for `6.1-sol` or if `6.2-sol` feels overly terse/conservative on a specific task.
-  - `-m gpt-6.2-astra`: use only when the user explicitly wants maximum reasoning horsepower on a very hard problem (smaller context window).
-  - Reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`, `ultra`): default `high`; lower to `medium` for fast lightweight checks.
+1. **Never run bare `codex`**: always invoke Codex through `<skill-dir>/scripts/codex-runner.mjs` using `--request-file`. Derive `<skill-dir>` from the exact path of this `SKILL.md` in `<skills>` (`<skill-dir>/scripts/codex-runner.mjs`). If the runner file does not exist on disk, stop and report a clear setup error rather than falling back to raw `codex`.
+2. **Never interpolate prompts or caller options into shell arguments**: always write a JSON request file via `write_file` and pass only the runner path and `--request-file` path to `run_command`.
+3. **Never silently escalate permissions**: use `read-only` for discussion/critique/review and `auto-review` for coding/execution unless the user explicitly asks for `workspace-write` or `danger-full-access`.
 
-## Critical Sandbox Guardrail
+## Named Multi-Turn & Parallel Codex Threads
 
-The user's global `~/.codex/config.toml` may set `sandbox_mode = "danger-full-access"`.
-**NEVER run bare `codex exec` without an explicit sandbox constraint:**
+Give each thread a directory at `<Artifact Directory Path>/scratch/codex/<thread>/`. Use a short lowercase slug such as `default`, `architect`, `reviewer`, or `impl`.
 
-- Read-only tasks (`critic` / research): always pass `-s read-only`.
-- Diff review (`review`): always pass `-c sandbox_mode=read-only`.
-- Code implementation (`work`): always pass `-s workspace-write --approve-for-me` (add `--worktree` if the user wants an isolated Git worktree).
-- Session continuation (`resume`): `codex exec resume` does not take `-s`, so **always** pass `-c sandbox_mode=read-only` or `-c sandbox_mode=workspace-write`.
-- Outside a Git repository: append `--skip-git-repo-check`.
+- `state.json` holds the thread's session binding and turn summaries.
+- `turn-<id>-request.json` contains the request for one attempt.
+- `turn-<id>-events.jsonl` is the event journal. `codex-runner.mjs` derives this path alongside `turn-<id>-output.md` unless the request supplies `eventsFile`.
+- `turn-<id>-output.md` contains the final Markdown reply.
 
-## Cross-Platform Prompt Piping & Live Monitoring
+Choose a unique turn stem for every attempt, including retries. Use `turn-1` for the first attempt, or `turn-<N>-<short-tag>` when concurrent submissions might choose the same turn number. Use the same stem for the request, output, and journal so attempts cannot overwrite one another. Keep the output and journal paths distinct from the prompt and state paths.
 
-- **Stdin piping**: always pipe multi-line prompts via stdin (`-`) instead of shell argv so quotes and UTF-8 text pass cleanly:
-  - **Windows PowerShell**: `@' ... '@ | codex exec ... -` (with `$out = Join-Path $env:TEMP "codex-<mode>-$(Get-Date -Format 'HHmmss').md"`)
-  - **macOS / Linux (`bash`/`zsh`)**: `codex exec ... - <<'EOF' ... EOF` (with `out="$(mktemp -t codex-XXXXXX.md)"`)
-- **Clean output capture**: pass `-o <out-file>` whenever tool chatter might be long, and note the `session id` printed by Codex for follow-up `resume` turns.
-- **Native live monitoring**: For non-trivial Codex runs (typically 1–3+ min), call `run_command` with `WaitMsBeforeAsync: 5000` and `NotificationTimeoutSeconds: 300`. Antigravity moves the command into its native Background Tasks panel with a live streaming log so the user can watch Codex's progress in real time, and wakes you up automatically on completion—do not poll in a loop.
+### Step 1: Write `turn-<id>-request.json` (`write_file`)
 
-## Invocation Patterns
+- **Turn 1 (`exec` or `review`)**:
+  ```json
+  {
+    "action": "exec",
+    "cwd": "/abs/path/to/workspace",
+    "mode": "read-only",
+    "model": "gpt-6.2-sol",
+    "effort": "high",
+    "stateFile": "<Artifact Directory Path>/scratch/codex/<thread>/state.json",
+    "outputFile": "<Artifact Directory Path>/scratch/codex/<thread>/turn-1-output.md",
+    "prompt": "<your message to Codex>"
+  }
+  ```
+- **Turn 2+ (`resume` in the same `<thread>`)**:
+  - Use `"action": "resume"` **only if** the prior turn established a valid `sessionId` in `state.json`. If a fresh `exec` failed before persisting a session, do not silently resume an older unrelated thread.
+  - Omit `session`, `cwd`, `mode`, `model`, and `effort` to inherit them automatically from `state.json` (preserving full context and prompt cache), **or explicitly include any field you want to override** for this turn (e.g. `"mode": "auto-review"` when moving from design discussion to implementation, or `"mode": "read-only"` to drop back down):
+    ```json
+    {
+      "action": "resume",
+      "stateFile": "<Artifact Directory Path>/scratch/codex/<thread>/state.json",
+      "outputFile": "<Artifact Directory Path>/scratch/codex/<thread>/turn-2-output.md",
+      "prompt": "<your follow-up or pushback to Codex>"
+    }
+    ```
 
-### 1. Critic Mode (方案挑刺 / 对抗谄媚 / 只读调研)
+### Step 2: Run `codex-runner.mjs` (`run_command`)
 
-**Windows PowerShell:**
-```powershell
-$out = Join-Path $env:TEMP "codex-critic-$(Get-Date -Format 'HHmmss').md"
-@'
-[Task / Proposal Context]
-...
+Invoke with single quotes around both paths (escape embedded single quotes cleanly if any: `'\''` in POSIX shells, `''` in PowerShell):
 
-[Critique Rules]
-- Be direct and skeptical; do NOT flatter or soften real flaws.
-- Group findings strictly into 3 buckets:
-  1. Blockers (hard flaws, wrong assumptions, breaking failure modes)
-  2. Concrete Edge Cases (specific inputs/states that break the design)
-  3. Ignorable Nits (optional polish)
-- Every Blocker or Edge Case MUST state a concrete trigger scenario.
-- Do NOT invent complexity or recommend over-engineered abstractions for simple problems.
-'@ | codex exec -C "<WORKSPACE_DIR>" -s read-only -m gpt-6.2-sol -c model_reasoning_effort=high -o $out -
+```text
+node '<skill-dir>/scripts/codex-runner.mjs' --request-file '<Artifact Directory Path>/scratch/codex/<thread>/turn-<id>-request.json'
 ```
 
-**macOS / Linux (`bash`/`zsh`):**
-```bash
-out="$(mktemp -t codex-critic-XXXXXX.md)"
-codex exec -C "<WORKSPACE_DIR>" -s read-only -m gpt-6.2-sol -c model_reasoning_effort=high -o "$out" - <<'EOF'
-<same structured prompt as above>
-EOF
-```
+- Set `WaitMsBeforeAsync: 5000`, `NotificationTimeoutSeconds: 300`, and a clear `toolSummary` (e.g. `Codex Architect turn 1` or `Codex diff review`).
+- **Async & parallel execution**: if a run backgrounds, do **not** poll in a loop—either launch additional independent threads (with distinct `<thread>` names) in parallel or stop calling tools and wait for the automatic task-completion notification.
+- **Git isolation (optional)**: if you want Codex to implement edits without touching the main working tree, create a dedicated `git worktree` first and pass its path as `cwd`.
 
-### 2. Review Mode (独立 Diff / 代码审查)
+### Step 3: Read & Handle the Result
 
-Review uncommitted changes (staged, unstaged, untracked) — works identically on PowerShell and POSIX shells (adjust temp path variable syntax per shell):
+1. Check the `CODEX_RUNNER_RESULT` footer at the end of stdout (or read `state.json` via `read_file` if stdout was truncated). `RUN_ID` identifies this runner attempt. `EVENTS_FILE` gives the path to its JSONL event journal.
+2. **On `STATUS=completed` and `REPLY_READY=true`**:
+   - Read `<OUTPUT_FILE>` via `read_file` (continuing through remaining lines if chunked) so nothing is dropped.
+   - Surface Codex's real engineering findings honestly—don't hide genuine blockers or failure modes it caught, and don't blindly adopt over-defensive bloat.
+3. **On `STATUS=failed` or `STATUS=interrupted` (or non-zero exit)**:
+   - Do **not** silently retry (especially in `auto-review` / `workspace-write` / `danger-full-access`, where partial edits may already exist).
+   - Inspect `state.json` and the error output, and report `STATUS`, `EXIT_CODE`, `SESSION_ID` (if persisted), and `STATE_FILE` clearly.
 
-```bash
-codex exec -C "<WORKSPACE_DIR>" review --uncommitted -m gpt-6.2-sol -c sandbox_mode=read-only -c model_reasoning_effort=high -o "<OUT_FILE>"
-```
+## Live Conversation Pane (`Codex` sidecar)
 
-Other targets:
-- Against a branch: replace `--uncommitted` with `--base <BRANCH>`.
-- Specific commit: replace `--uncommitted` with `--commit <SHA>`.
+When starting or resuming a Codex thread in Antigravity Desktop, emit this clickable native pill once in the chat so the user can open or toggle the live viewer in the side pane. Skip it on later turns if the chat already contains it.
 
-### 3. Work Mode (边界清晰的高精度实现)
+[Codex](sidecar://codex-as-subagent/codex_pane/)
 
-Before invoking `work` mode, make sure requirements, boundaries, and acceptance checks are crystal clear (aligned with the user first if anything is ambiguous).
+For terminal handoff, local `codex exec` sessions are stored with `source: "exec"`. The user can inspect or continue a thread in the interactive CLI with `codex resume <SESSION_ID>` or find it in the picker with `codex resume --include-non-interactive`. External terminal turns bypass the plugin's lock and pane journal.
 
-**Windows PowerShell:**
-```powershell
-$out = Join-Path $env:TEMP "codex-work-$(Get-Date -Format 'HHmmss').md"
-@'
-[Goal]
-...
+## Request Fields Reference
 
-[Allowed Scope & Files]
-- ...
+| Field | Values & Notes |
+| :--- | :--- |
+| `action` | `"exec"` (Turn 1 default), `"resume"` (Turn 2+ default), or `"review"` (always `read-only`) |
+| `mode` | `"read-only"` (default for discussion/critique/inspection), `"auto-review"` (default for coding/execution: `workspace-write` + Codex Guardian auto-review), `"workspace-write"` (strict workspace-only sandbox), or `"danger-full-access"` (**only** when the user explicitly requests full access—never self-escalate; `review` forces `read-only`) |
+| `model` | `"gpt-6.2-sol"` (default), `"gpt-6.1-sol"` (if `6.2-sol` feels overly terse), `"gpt-6.2-astra"` (max reasoning depth, smaller context) |
+| `effort` | `"low"`, `"medium"`, `"high"` (default), `"xhigh"`, `"max"`, `"ultra"` |
+| `reviewTarget` | `"uncommitted"`, `"base:<branch>"`, or `"commit:<sha>"` — **mutually exclusive** with `prompt` / `promptFile`! For custom review focus, use `action: "review"`, omit `reviewTarget`, and state scope + focus inside `prompt`. |
+| `cwd` | Target repository/directory path (inherited automatically on `resume`) |
+| `skipGitRepoCheck` | `true` only when deliberately running outside a Git repository |
+| `prompt` / `promptFile` | Inline UTF-8 prompt string or path to an existing prompt file (mutually exclusive) |
+| `eventsFile` | Optional path for this attempt's JSONL event journal. Defaults to `turn-<id>-events.jsonl` alongside `turn-<id>-output.md`. |
 
-[Explicit Non-Goals (Do NOT do)]
-- Do NOT refactor unrelated code.
-- Do NOT add unrequested abstractions, fallback layers, or over-defensive validation.
-- ...
+## Optional Collaboration Tips (Recommended, Not Rigid)
 
-[Acceptance Criteria & Verification Commands]
-- ...
+Choose when to work directly or involve Codex based on the task and each model's strengths. Each option below is a recommendation.
 
-[Output]
-Summarize exact files changed, edge cases handled, and verification command results.
-'@ | codex exec -C "<WORKSPACE_DIR>" -s workspace-write --approve-for-me -m gpt-6.2-sol -c model_reasoning_effort=high -o $out -
-```
-
-**macOS / Linux (`bash`/`zsh`):**
-```bash
-out="$(mktemp -t codex-work-XXXXXX.md)"
-codex exec -C "<WORKSPACE_DIR>" -s workspace-write --approve-for-me -m gpt-6.2-sol -c model_reasoning_effort=high -o "$out" - <<'EOF'
-<same structured task contract as above>
-EOF
-```
-
-### 4. Resume Mode (多轮追问 / 反驳 / 补修)
-
-Reuse the `session id` from the prior turn when pushing back on Codex's critique or asking it to fix review findings (omit `--ephemeral` on sessions you may resume):
-
-**Windows PowerShell:**
-```powershell
-$out = Join-Path $env:TEMP "codex-resume-$(Get-Date -Format 'HHmmss').md"
-@'
-<Follow-up question, pushback, or targeted fix request>
-'@ | codex exec resume <SESSION_ID> -m gpt-6.2-sol -c sandbox_mode=read-only -c model_reasoning_effort=high -o $out -
-```
-
-**macOS / Linux (`bash`/`zsh`):**
-```bash
-out="$(mktemp -t codex-resume-XXXXXX.md)"
-codex exec resume <SESSION_ID> -m gpt-6.2-sol -c sandbox_mode=read-only -c model_reasoning_effort=high -o "$out" - <<'EOF'
-<Follow-up question, pushback, or targeted fix request>
-EOF
-```
-
-Use `-c sandbox_mode=workspace-write` when resuming a `work` session that needs to edit files.
-
-## Post-Run Synthesis (Your Responsibility)
-
-1. **Counter both failure modes**:
-   - Do not hide or water down real Blockers / Edge Cases Codex caught.
-   - Do not blindly obey GPT's over-defensive instincts (excessive boilerplate guards, speculative abstractions, unnecessary config knobs). Separate genuine risks from over-engineering when presenting to the user.
-2. **Verify `work` outputs yourself**:
-   - Inspect `git diff` / changed files and run or confirm the acceptance tests before reporting success.
-3. **Clean up temp files** (`$out`) when no longer needed.
+- **Multi-turn discussion** can help when a design tradeoff is still open. Share the problem, constraints, and code paths, then resume the same thread as needed to test simpler alternatives.
+- **Parallel bounded subtasks** can run in separate named Codex threads when the work splits cleanly into independent tracks with disjoint file ownership or separate Git worktrees.
+- **Independent skeptical review** can surface blockers and concrete failure scenarios. Ask Codex to distinguish them from minor issues.
+- **Bounded implementation**: align scope, explicit non-goals, and verification commands before running with `mode: "auto-review"` (or `"workspace-write"`, or `"danger-full-access"` only if explicitly requested); inspect `git diff` and run verification yourself afterward.
