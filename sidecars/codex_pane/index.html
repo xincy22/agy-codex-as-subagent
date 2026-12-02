@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; frame-src 'none'; child-src 'none'">
+  <title>Codex</title>
+  <link rel="stylesheet" href="/vendor/katex/katex.min.css">
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/preload.js"></script>
+  <script src="/vendor/katex/katex.min.js" defer></script>
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="toolbar">
+    <nav id="threads" aria-label="Codex threads"></nav>
+    <div id="thread-meta" class="thread-meta" hidden></div>
+  </header>
+  <main id="viewport" aria-label="Codex conversation">
+    <p class="placeholder" id="placeholder" role="status">Loading Codex threads…</p>
+    <div id="transcript"></div>
+  </main>
+  <form id="composer" class="composer" aria-label="Direct message to Codex" hidden>
+    <div class="composer-field">
+      <textarea id="composer-prompt" rows="1" aria-label="Message Codex"></textarea>
+      <div class="composer-actions">
+        <div class="composer-controls">
+          <span class="select-pill">
+            <select id="composer-model" aria-label="Model">
+              <option value="gpt-6.2-sol" selected>GPT-6.2-Sol</option>
+              <option value="gpt-6.2-astra">GPT-6.2-Astra</option>
+              <option value="gpt-6.1-sol">GPT-6.1-Sol</option>
+            </select>
+            <svg class="select-chev" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4.5 6.25L8 9.75L11.5 6.25" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </span>
+          <span class="select-pill">
+            <select id="composer-effort" aria-label="Reasoning effort">
+              <option value="low">Low</option>
+              <option value="medium">Medium</option>
+              <option value="high" selected>High</option>
+              <option value="xhigh">XHigh</option>
+              <option value="max">Max</option>
+              <option value="ultra">Ultra</option>
+            </select>
+            <svg class="select-chev" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4.5 6.25L8 9.75L11.5 6.25" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </span>
+          <span class="select-pill">
+            <select id="composer-mode" aria-label="Execution mode">
+              <option value="read-only">Read-only</option>
+              <option value="auto-review" selected>Auto-review</option>
+              <option value="workspace-write">Workspace write</option>
+              <option value="danger-full-access">Full access</option>
+            </select>
+            <svg class="select-chev" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4.5 6.25L8 9.75L11.5 6.25" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </span>
+        </div>
+        <div class="composer-send">
+          <div id="context-wrap" class="context-wrap" hidden>
+            <button id="context-btn" class="context-pill" type="button" aria-expanded="false" aria-controls="context-popover" aria-label="Context usage"></button>
+            <div id="context-popover" class="context-popover" role="region" aria-label="Session context details" hidden></div>
+          </div>
+          <kbd id="composer-shortcut" aria-hidden="true"></kbd>
+          <button id="composer-submit" class="composer-submit" type="submit" disabled>Send</button>
+        </div>
+      </div>
+    </div>
+  </form>
+  <div id="notice" class="notice" role="status" hidden></div>
+</body>
+</html>
