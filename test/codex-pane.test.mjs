@@ -1,18 +1,20 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import {
-  linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync,
+  existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync,
+  rmSync, statSync, symlinkSync, utimesSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { runInNewContext } from "node:vm";
 import {
-  isPidAlive, isValidConversationId, isValidThreadSlug, listThreads, parseEvents, readAvailableModels, readGitBranch,
-  readSessionTelemetry, readThread, registerAssetRoutes, registerSendRoute, registerViewerRoutes, resolveScratchRoot,
-  sendToThread,
+  deleteThread, enqueueThreadMessage, interruptThread, isPidAlive, isValidConversationId, isValidThreadSlug, listThreads, parseEvents,
+  readAvailableModels, readGitBranch, readSessionTelemetry, readThread, registerAssetRoutes, registerControlRoutes,
+  registerSendRoute, registerViewerRoutes, removeQueuedMessage, resolveScratchRoot, sendToThread, steerThread,
 } from "../sidecars/codex_pane/main.mjs";
 
 const CONVERSATION = "a0b1c2d3-0000-0000-0000-0123456789ab";
@@ -39,7 +41,7 @@ function fixture(t) {
   const root = join(appData, "brain", CONVERSATION, "scratch", "codex");
   mkdirSync(root, { recursive: true });
   return {
-    work, appData, root, options: { appDataDirs: [appData] },
+    work, appData, root, options: { appDataDirs: [appData], trustedAuthDir: join(work, "trusted-auth") },
     addThread(name, state, files = {}) {
       const directory = join(root, name);
       mkdirSync(directory, { recursive: true });
@@ -56,6 +58,23 @@ function fixture(t) {
 
 function writeJson(path, value) {
   writeFileSync(path, JSON.stringify(value));
+}
+
+function readJson(path) {
+  return JSON.parse(readFileSync(path, "utf8"));
+}
+
+const sha256 = (value) => createHash("sha256").update(value).digest("hex");
+const authPath = (options, thread, id) =>
+  join(options.trustedAuthDir, sha256(`${realpathSync(thread)}:${id}`) + ".json");
+
+function controlRoutes(options, register = registerControlRoutes) {
+  const routes = new Map();
+  class SdkResponse {
+    constructor(body, opts) { Object.assign(this, opts, { body }); }
+  }
+  register({ api(path, handler, method) { routes.set(method + " " + path, handler); } }, SdkResponse, options);
+  return routes;
 }
 
 function sendFixture(t) {
@@ -175,6 +194,7 @@ test("rejects invalid send body fields and path identifiers before creating a re
   assert.equal((await sendToThread("../bad", "architect", payload, options)).status, 400);
   assert.equal((await sendToThread(CONVERSATION, "../architect", payload, options)).status, 400);
   assert.equal((await sendToThread(CONVERSATION, "missing", payload, options)).status, 404);
+  assert.equal((await send({ ...payload, mode: "danger-full-access" })).code, "full_access_unconfirmed");
   assert.deepEqual(calls, []);
   assert.deepEqual(readdirSync(thread), ["state.json"]);
 });
@@ -319,6 +339,9 @@ test("blocks concurrent sends while a detached runner is starting", async (t) =>
   const first = send(payload, { spawnFn: (...args) => (child = spawn(...args)) });
   try {
     assert.equal((await send()).code, "busy");
+    assert.deepEqual(deleteThread(CONVERSATION, "architect", options), {
+      status: 409, ok: false, code: "busy", error: "Thread is currently running. Stop it before closing.",
+    });
     assert.equal((await first).ok, true);
     assert.equal(readThread(CONVERSATION, "architect", options).busy, true);
     assert.equal(readdirSync(thread).filter((name) => name.endsWith("-request.json")).length, 1);
@@ -956,6 +979,28 @@ test("safe composer defaults preserve safe modes and never inherit full access",
   for (const mode of ["danger-full-access", "unknown", null, undefined]) assert.equal(safeComposerMode(mode), "auto-review");
 });
 
+test("posts exact run IDs for Steer and Stop and explicit full-access confirmation for Queue", async () => {
+  const calls = [];
+  const window = { sidecar: { async fetch(path, options) {
+    calls.push([path, JSON.parse(options.body)]);
+    return { ok: true, json: async () => ({ ok: true }) };
+  } } };
+  const { steerMessage, interruptRun, queueMessage } = runInNewContext(
+    appSource + "\n({ steerMessage, interruptRun, queueMessage })", { window });
+  await steerMessage(CONVERSATION, "architect", "Guidance", "run-1");
+  await interruptRun(CONVERSATION, "architect", "run-2");
+  await queueMessage(CONVERSATION, "architect", "Follow-up", "danger-full-access", "gpt-6.2-astra", "xhigh", true);
+  const target = { conversationId: CONVERSATION, thread: "architect" };
+  assert.deepEqual(calls, [
+    ["/api/steer", { ...target, prompt: "Guidance", expectedRunId: "run-1" }],
+    ["/api/interrupt", { ...target, expectedRunId: "run-2" }],
+    ["/api/queue/add", {
+      ...target, prompt: "Follow-up", mode: "danger-full-access", model: "gpt-6.2-astra", effort: "xhigh",
+      fullAccessConfirmed: true,
+    }],
+  ]);
+});
+
 test("labels unverified output and refreshes the label when the same reply becomes verified", () => {
   const updateReply = runInNewContext(appSource + "\nupdateReply", { URL });
   let markup;
@@ -1258,6 +1303,417 @@ test("registers vendored KaTeX CSS, JS, and woff2 font asset routes", () => {
   const sampleFont = pages.get(fontRoutes[0])();
   assert.equal(sampleFont.contentType, "font/woff2");
   assert.ok(Buffer.isBuffer(sampleFont.body) && sampleFont.body.length > 0);
+});
+
+test("registers control routes as POST-only and handles steer, interrupt, and lock-free queue lifecycle", async (t) => {
+  const { options, addThread } = fixture(t);
+  const routes = controlRoutes({ ...options, ackTimeoutMs: 1500 });
+  assert.deepEqual([...routes.keys()], [
+    "POST /api/steer",
+    "POST /api/interrupt",
+    "POST /api/queue/add",
+    "POST /api/queue/remove",
+    "POST /api/thread/delete",
+  ]);
+
+  const cwd = mkdtempSync(join(tmpdir(), "codex-pane-ctl-cwd-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const livePid = process.pid;
+  const threadDir = addThread("live", {
+    sessionId: SESSION,
+    cwd,
+    mode: "auto-review",
+    model: "gpt-6.2-sol",
+    effort: "high",
+    status: "running",
+    activeRun: {
+      runId: "run-live-1",
+      pid: livePid,
+      childPid: livePid,
+      transport: "app-server",
+      turnId: "turn-abc",
+      canSteer: true,
+      canInterrupt: true,
+      mode: "danger-full-access",
+    },
+    turns: [],
+  });
+
+  const snap = readThread(CONVERSATION, "live", options);
+  assert.equal(snap.canSteer, true);
+  assert.equal(snap.canInterrupt, true);
+  assert.equal(snap.activeMode, "danger-full-access");
+  assert.equal(snap.transport, "app-server");
+  assert.deepEqual(snap.queued, []);
+
+  // Simulate the runner acknowledging steer and interrupt control files.
+  const controlDir = join(threadDir, "control");
+  const responder = setInterval(() => {
+    try {
+      for (const name of readdirSync(controlDir)) {
+        const m = /^(steer|interrupt)-(.+)\.json$/.exec(name);
+        if (!m) continue;
+        const inboxPath = join(controlDir, name);
+        const data = readJson(inboxPath);
+        rmSync(inboxPath);
+        writeJson(join(controlDir, `ack-${m[2]}.json`), {
+          id: m[2], ok: data.runId === "run-live-1", turnId: "turn-abc",
+        });
+      }
+    } catch {
+      // controlDir not created yet
+    }
+  }, 20);
+  t.after(() => clearInterval(responder));
+
+  const target = { conversationId: CONVERSATION, thread: "live", expectedRunId: "run-live-1" };
+  const steered = await routes.get("POST /api/steer")({ ...target, prompt: "Add a regression test too" });
+  assert.equal(steered.status, 200);
+  assert.equal(JSON.parse(steered.body).ok, true);
+  assert.equal(JSON.parse(steered.body).turnId, "turn-abc");
+
+  const interrupted = await routes.get("POST /api/interrupt")(target);
+  assert.equal(interrupted.status, 200);
+  assert.equal(JSON.parse(interrupted.body).ok, true);
+
+  // Queue add, readThread listing, invalid ID rejection, and remove.
+  const queued = await enqueueThreadMessage(CONVERSATION, "live", {
+    prompt: "Run full checks next",
+    mode: "auto-review",
+    model: "gpt-6.2-sol",
+    effort: "high",
+  }, options);
+  assert.equal(queued.status, 200);
+  assert.equal(queued.dispatched, false);
+  const withQueue = readThread(CONVERSATION, "live", options);
+  assert.equal(withQueue.queued.length, 1);
+  assert.equal(withQueue.queued[0].prompt, "Run full checks next");
+
+  assert.equal(removeQueuedMessage(CONVERSATION, "live", { id: "../state" }, options).status, 400);
+  const removed = removeQueuedMessage(CONVERSATION, "live", { id: queued.item.id }, options);
+  assert.equal(removed.status, 200);
+  assert.deepEqual(readThread(CONVERSATION, "live", options).queued, []);
+
+  // Exec-transport active run rejects steer cleanly with 409 steer_unsupported.
+  addThread("exec-only", {
+    sessionId: SESSION,
+    cwd,
+    mode: "read-only",
+    status: "running",
+    activeRun: {
+      runId: "run-exec-1",
+      pid: livePid,
+      transport: "exec",
+      turnId: null,
+      canSteer: false,
+      canInterrupt: true,
+    },
+    turns: [],
+  });
+  const unsupported = await steerThread(CONVERSATION, "exec-only", { prompt: "nope" }, options);
+  assert.equal(unsupported.status, 409);
+  assert.equal(unsupported.code, "steer_unsupported");
+});
+
+test("deletes an idle thread through POST, evicts its cached artifacts, and removes its trusted queue authorization", async (t) => {
+  const { options, work, addThread } = fixture(t);
+  const threadName = "done";
+  const thread = addThread(threadName, { sessionId: SESSION, cwd: work, status: "completed" }, {
+    "turn-1-request.json": { prompt: "Cached prompt" }, "turn-1-output.md": "Cached reply",
+  });
+  const sibling = addThread("done-sibling", null, { "turn-1-output.md": "Keep this" });
+  const moduleUrl = new URL("../sidecars/codex_pane/main.mjs", import.meta.url);
+  const instrumented = join(work, "pane-with-cache-access.mjs");
+  // Keep inspection of the private cache confined to this test module.
+  writeFileSync(instrumented, readFileSync(moduleUrl, "utf8") + "\nexport { artifactCache, cachedBytes };\n");
+  const pane = await import(pathToFileURL(instrumented));
+  assert.equal(pane.readThread(CONVERSATION, threadName, options).turns[0].reply, "Cached reply");
+  pane.readThread(CONVERSATION, "done-sibling", options);
+  const cachedPaths = () => [...pane.artifactCache.values()].map((entry) => entry.path);
+  assert.ok(cachedPaths().includes(join(realpathSync(thread), "turn-1-output.md")));
+  assert.ok(cachedPaths().includes(join(realpathSync(thread), "turn-1-request.json")));
+  const queued = await pane.enqueueThreadMessage(CONVERSATION, threadName, {
+    prompt: "Pending full access", mode: "danger-full-access", fullAccessConfirmed: true,
+  }, { ...options, disableAutoDispatch: true });
+  const authorization = authPath(options, thread, queued.item.id);
+  assert.ok(existsSync(authorization));
+
+  const route = controlRoutes(options, pane.registerControlRoutes).get("POST /api/thread/delete");
+  const res = route({ conversationId: CONVERSATION, thread: threadName });
+  assert.equal(res.status, 200);
+  assert.deepEqual(JSON.parse(res.body), { ok: true, thread: threadName });
+  assert.equal(existsSync(thread), false);
+  assert.equal(existsSync(authorization), false);
+  assert.deepEqual(cachedPaths(), [join(realpathSync(sibling), "turn-1-output.md")]);
+  assert.equal(pane.cachedBytes, Buffer.byteLength("Keep this"));
+  assert.equal(route({ conversationId: CONVERSATION, thread: threadName }).status, 404);
+});
+
+test("refuses to delete live, locked, missing, symlinked, or invalid threads", (t) => {
+  const { options, root, work, addThread } = fixture(t);
+  const running = addThread("running", { status: "running", activeRun: { childPid: process.pid } });
+  const locked = addThread("locked", { status: "completed" }, { "state.json.lock": "{}" });
+  const outside = join(work, "outside");
+  mkdirSync(outside);
+  writeFileSync(join(outside, "keep"), "Outside");
+  symlinkSync(outside, join(root, "linked"), DIRECTORY_LINK);
+  for (const [conversationId, name, status, code] of [
+    [CONVERSATION, "running", 409, "busy"], [CONVERSATION, "locked", 409, "busy"],
+    [CONVERSATION, "missing", 404, "not_found"], [CONVERSATION, "linked", 404, "not_found"],
+    [CONVERSATION, "../outside", 400, "invalid_input"], [CONVERSATION, "..", 400, "invalid_input"],
+    [CONVERSATION, "nested/thread", 400, "invalid_input"], ["../" + CONVERSATION, "locked", 400, "invalid_input"],
+  ]) {
+    const result = deleteThread(conversationId, name, options);
+    assert.equal(result.status, status, name);
+    assert.equal(result.code, code, name);
+  }
+  assert.ok(existsSync(running));
+  assert.ok(existsSync(locked));
+  assert.equal(readFileSync(join(outside, "keep"), "utf8"), "Outside");
+});
+
+test("rejects Steer and Stop for a changed run and requires the exact run ID over HTTP", async (t) => {
+  const { options, addThread } = fixture(t);
+  const thread = addThread("live", {
+    status: "running",
+    activeRun: { pid: process.pid, runId: "new", turnId: "turn", transport: "app-server", canSteer: true, canInterrupt: true },
+  });
+  const changed = { status: 409, ok: false, code: "run_changed", error: "Active run changed; refresh and retry." };
+  assert.deepEqual(await steerThread(CONVERSATION, "live", { prompt: "Steer", expectedRunId: "old" }, options), changed);
+  assert.deepEqual(await interruptThread(CONVERSATION, "live", { ...options, expectedRunId: "old" }), changed);
+  const routes = controlRoutes(options);
+  for (const action of ["steer", "interrupt"]) {
+    const route = routes.get("POST /api/" + action);
+    const target = { conversationId: CONVERSATION, thread: "live", prompt: "Steer" };
+    for (const expectedRunId of [undefined, null, 4, "", " "]) {
+      const res = await route({ ...target, expectedRunId });
+      assert.equal(res.status, 400);
+      assert.equal(JSON.parse(res.body).code, "invalid_input");
+    }
+    const res = await route({ ...target, expectedRunId: "old" });
+    assert.equal(res.status, 409);
+    assert.equal(JSON.parse(res.body).code, "run_changed");
+  }
+  assert.deepEqual(readdirSync(thread), ["state.json"]);
+});
+
+test("exposes Stop only when the live run explicitly supports graceful interruption", async (t) => {
+  const { options, addThread } = fixture(t);
+  const activeRun = { pid: process.pid, runId: "legacy" };
+  const thread = addThread("legacy", { status: "running", activeRun });
+  for (const canInterrupt of [undefined, false, "true"]) {
+    writeJson(join(thread, "state.json"), { status: "running", activeRun: { ...activeRun, canInterrupt } });
+    const snapshot = readThread(CONVERSATION, "legacy", options);
+    assert.equal(snapshot.activeRunId, "legacy");
+    assert.equal(snapshot.canInterrupt, false);
+    assert.deepEqual(await interruptThread(CONVERSATION, "legacy", { ...options, expectedRunId: "legacy" }), {
+      status: 409, ok: false, code: "interrupt_unsupported", error: "Active Codex run does not support graceful interruption.",
+    });
+  }
+  assert.deepEqual(readdirSync(thread), ["state.json"]);
+});
+
+test("reports consumed control messages as uncertain and retracts pending messages after timeout", async (t) => {
+  const { options, addThread } = fixture(t);
+  const thread = addThread("live", {
+    status: "running", activeRun: {
+      pid: process.pid, runId: "run", turnId: "turn", transport: "app-server", canSteer: true, canInterrupt: true,
+    },
+  });
+  const target = { ...options, expectedRunId: "run", ackTimeoutMs: 20 };
+  const control = join(thread, "control");
+  for (const [action, invoke] of [
+    ["steer", () => steerThread(CONVERSATION, "live", { prompt: "Hello", expectedRunId: "run" }, target)],
+    ["interrupt", () => interruptThread(CONVERSATION, "live", target)],
+  ]) {
+    const request = invoke();
+    const [name] = readdirSync(control);
+    const file = join(control, name);
+    const { id, runId } = readJson(file);
+    assert.equal(runId, "run");
+    assert.equal(name, action + "-" + id + ".json");
+    rmSync(file);
+    assert.deepEqual(await request, {
+      status: 504, ok: false, code: action + "_uncertain", uncertain: true, id,
+      error: "Operation was delivered to Codex but timed out waiting for confirmation.",
+    });
+    const pending = await invoke();
+    assert.equal(pending.status, 409);
+    assert.equal(pending.code, action + "_timeout");
+    assert.deepEqual(readdirSync(control), []);
+  }
+});
+
+test("requires explicit full-access confirmation and puts a private, expiring authorization beside the trusted records", async (t) => {
+  const { options, thread } = sendFixture(t);
+  const payload = { prompt: "  Full access prompt.\n", mode: "danger-full-access" };
+  const queue = (extra) => enqueueThreadMessage(CONVERSATION, "architect", { ...payload, ...extra },
+    { ...options, disableAutoDispatch: true });
+  for (const fullAccessConfirmed of [undefined, false, "true", 1]) {
+    const refused = await queue({ fullAccessConfirmed });
+    assert.equal(refused.status, 400);
+    assert.equal(refused.code, "full_access_unconfirmed");
+  }
+  assert.deepEqual(readdirSync(thread), ["state.json"]);
+  assert.equal(existsSync(options.trustedAuthDir), false);
+
+  const earliestExpiry = Date.now() + 24 * 60 * 60 * 1000;
+  const { item, ...accepted } = await queue({ fullAccessConfirmed: true });
+  const latestExpiry = Date.now() + 24 * 60 * 60 * 1000;
+  assert.deepEqual(accepted, { status: 200, ok: true, dispatched: false });
+  const file = authPath(options, thread, item.id);
+  const { expiresAt, ...record } = readJson(file);
+  assert.deepEqual(record, {
+    id: item.id, threadDir: realpathSync(thread), mode: payload.mode,
+    promptSha256: sha256(payload.prompt), createdAt: item.createdAt,
+  });
+  assert.ok(Date.parse(expiresAt) >= earliestExpiry && Date.parse(expiresAt) <= latestExpiry);
+  const queueFile = join(thread, "queue", item.id + ".json");
+  assert.deepEqual(readJson(queueFile), item);
+  assert.equal(readdirSync(options.trustedAuthDir).length, 1);
+  if (process.platform !== "win32") {
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+    assert.equal(statSync(queueFile).mode & 0o777, 0o600);
+  }
+  assert.equal(removeQueuedMessage(CONVERSATION, "architect", { id: item.id }, options).status, 200);
+  assert.equal(existsSync(queueFile), false);
+  assert.equal(existsSync(file), false);
+});
+
+test("idle enqueue dispatches the oldest message and preserves settings and FIFO within a single millisecond", async (t) => {
+  const { options, thread, state, calls } = sendFixture(t);
+  writeJson(join(thread, "state.json"), { ...state, status: "interrupted", skipGitRepoCheck: true });
+  const enqueueTime = Date.now() + 1000;
+  t.mock.method(Date, "now", () => enqueueTime);
+  const queue = (prompt, { disableAutoDispatch = false, ...settings } = {}) =>
+    enqueueThreadMessage(CONVERSATION, "architect", { prompt, mode: "read-only", ...settings }, { ...options, disableAutoDispatch });
+  const first = await queue("Before Stop", {
+    disableAutoDispatch: true, mode: "danger-full-access", fullAccessConfirmed: true, model: "gpt-6.2-astra", effort: "xhigh",
+  });
+  const second = await queue("After Stop");
+  const third = await queue("One more");
+  assert.equal(second.dispatched, false);
+  assert.equal(third.dispatched, false);
+  assert.deepEqual([first, second, third].map(({ item }) => Number(item.id.split("-")[1])),
+    [enqueueTime, enqueueTime + 1, enqueueTime + 2]);
+  const [oldest, next] = calls.map(([, args]) => readJson(args[2]));
+  assert.equal(oldest.prompt, "Before Stop");
+  assert.equal(oldest.mode, "danger-full-access");
+  assert.equal(oldest.model, "gpt-6.2-astra");
+  assert.equal(oldest.effort, "xhigh");
+  assert.equal(oldest.skipGitRepoCheck, true);
+  assert.equal(next.prompt, "After Stop");
+  assert.equal(next.skipGitRepoCheck, true);
+  assert.equal(existsSync(authPath(options, thread, first.item.id)), false);
+  assert.deepEqual(readdirSync(join(thread, "queue")), [third.item.id + ".json"]);
+});
+
+test("refuses to dispatch a full-access queue item with tampered authorization and keeps its FIFO position", async (t) => {
+  const { options, thread, calls } = sendFixture(t);
+  const { item } = await enqueueThreadMessage(CONVERSATION, "architect", {
+    prompt: "Original", mode: "danger-full-access", fullAccessConfirmed: true,
+  }, { ...options, disableAutoDispatch: true });
+  const queue = join(thread, "queue");
+  writeJson(join(queue, item.id + ".json"), { ...item, prompt: "Replaced" });
+  const next = await enqueueThreadMessage(CONVERSATION, "architect", { prompt: "Later", mode: "read-only" }, options);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(readdirSync(queue).sort(), [item.id, next.item.id].map((id) => id + ".json"));
+  assert.equal(existsSync(authPath(options, thread, item.id)), true);
+});
+
+test("restores the oldest queue claim when the runner reports busy before acceptance", async (t) => {
+  const { options, thread } = sendFixture(t);
+  const { item } = await enqueueThreadMessage(CONVERSATION, "architect", {
+    prompt: "First", mode: "danger-full-access", fullAccessConfirmed: true,
+  }, { ...options, disableAutoDispatch: true });
+  writeFileSync(options.runnerPath, "process.stderr.write('Another Codex turn is already active\\n'); process.exit(2);\n");
+  const second = await enqueueThreadMessage(CONVERSATION, "architect", { prompt: "Later", mode: "read-only" }, {
+    ...options, spawnFn: (...args) => spawn(...args),
+  });
+  assert.equal(second.dispatched, false);
+  assert.deepEqual(readdirSync(join(thread, "queue")).sort(), [item.id, second.item.id].map((id) => id + ".json"));
+  assert.equal(existsSync(authPath(options, thread, item.id)), true);
+});
+
+test("preserves FIFO while a runner is handing its oldest queue claim to a new process", async (t) => {
+  const { options, thread, calls } = sendFixture(t);
+  const { item } = await enqueueThreadMessage(CONVERSATION, "architect", {
+    prompt: "First", mode: "read-only",
+  }, { ...options, disableAutoDispatch: true });
+  const dir = join(thread, "queue");
+  renameSync(join(dir, item.id + ".json"), join(dir, "claiming-" + item.id + ".json"));
+  const next = await enqueueThreadMessage(CONVERSATION, "architect", { prompt: "Later", mode: "read-only" }, options);
+  assert.equal(next.dispatched, false);
+  assert.deepEqual(calls, []);
+  assert.ok(existsSync(join(dir, next.item.id + ".json")));
+});
+
+for (const status of ["completed", "interrupted", "failed"]) {
+  test(`rechecks late queue entries when the pane runner closes after ${status}`, async (t) => {
+    const { options, thread, work, state, send } = sendFixture(t);
+    const gate = join(work, "allow-close");
+    writeFileSync(options.runnerPath, `
+import { existsSync } from "node:fs";
+console.log("[codex-runner] accepted runId=launched");
+const timer = setInterval(() => {
+  if (existsSync(${JSON.stringify(gate)})) clearInterval(timer);
+}, 10);
+`);
+    const requests = [];
+    let child;
+    const overrides = {
+      spawnFn(executable, args, config) {
+        requests.push(readJson(args[2]));
+        if (requests.length === 1) return (child = spawn(executable, args, config));
+        return { unref() {} };
+      },
+    };
+    assert.equal((await send(undefined, overrides)).ok, true);
+    child.ref();
+    try {
+      // The runner has already performed its final queue check, but the sidecar still owns the launch.
+      writeJson(join(thread, "state.json"), {
+        ...state, status, turns: [{ runId: "launched" }], skipGitRepoCheck: true,
+      });
+      const late = await enqueueThreadMessage(CONVERSATION, "architect",
+        { prompt: "Late follow-up", mode: "read-only" }, { ...options, ...overrides });
+      assert.equal(late.dispatched, false);
+      const closed = once(child, "close");
+      writeFileSync(gate, "");
+      await closed;
+      await new Promise((resolve) => setImmediate(resolve));
+      const queued = readThread(CONVERSATION, "architect", options).queued;
+      if (status === "completed") {
+        assert.deepEqual(queued, []);
+        assert.equal(requests.length, 2);
+        assert.equal(requests[1].prompt, "Late follow-up");
+        assert.equal(requests[1].skipGitRepoCheck, true);
+      } else {
+        assert.equal(queued[0]?.id, late.item.id);
+        assert.equal(requests.length, 1);
+      }
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        const closed = once(child, "close");
+        child.kill();
+        await closed;
+      }
+    }
+  });
+}
+
+test("interleaves user_steer items chronologically in buildTimelineSegments", () => {
+  const { buildTimelineSegments } = runInNewContext(appSource + "\n({ buildTimelineSegments })", { URL });
+  const segments = buildTimelineSegments([
+    { itemId: "c1", kind: "command", command: "ls", phase: "completed", exitCode: 0 },
+    { itemId: "u1", kind: "user_steer", promptSource: "panel_user", text: "Check edge case X too" },
+    { itemId: "c2", kind: "command", command: "npm test", phase: "completed", exitCode: 0 },
+  ], [], "All done");
+  assert.equal(segments.length, 3);
+  assert.equal(segments[0].type, "steps");
+  assert.equal(segments[1].type, "steer");
+  assert.equal(segments[1].item.text, "Check edge case X too");
+  assert.equal(segments[2].type, "steps");
 });
 
 test("declares the read-only auxiliary pane manifest and required frontend CSP", () => {

@@ -1,9 +1,9 @@
 import { ChildProcess, spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import {
-  accessSync, closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync,
-  statSync, unlinkSync, writeFileSync,
+  accessSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync,
+  realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -22,6 +22,14 @@ const DEFAULT_MODELS = [
 ];
 const MAX_PROMPT_BYTES = 256 * 1024;
 const LOCK_GRACE_MS = 5000;
+const QUEUE_ID_RE = /^q-\d{13,}-[0-9a-f]{8}$/;
+const QUEUE_CLAIM_PREFIX = "claiming-";
+const MAX_QUEUED_ITEMS = 10;
+const CONTROL_ACK_TIMEOUT_MS = 8000;
+const INTERRUPT_ACK_TIMEOUT_MS = 6000;
+const FULL_ACCESS_MODE = "danger-full-access";
+const FULL_ACCESS_AUTH_TTL_MS = 24 * 60 * 60 * 1000;
+let lastQueueTs = 0;
 const launchingThreads = new Map();
 const TURN_ARTIFACT = /^turn-(.+)-(request\.json|events\.jsonl|output\.md)$/;
 const COMMAND_PREVIEW_LIMIT = 4096;
@@ -163,7 +171,7 @@ function readCachedArtifact(thread, file, variant, decode) {
   if (text === null) return null;
   const value = decode(text);
   if (info.size <= CACHE_MAX_BYTES && sameFile(info, stat(path))) {
-    artifactCache.set(key, { info, value });
+    artifactCache.set(key, { path, info, value });
     cachedBytes += info.size;
     while (cachedBytes > CACHE_MAX_BYTES || artifactCache.size > CACHE_MAX_FILES) {
       evictFile(artifactCache.keys().next().value);
@@ -352,8 +360,8 @@ function threadSnapshot(root, name, { pidIsAlive = isPidAlive } = {}) {
     : records.map((turn) => turn.finishedAt ?? turn.startedAt)
       .filter((value) => timestamp(value)).sort((a, b) => timestamp(b) - timestamp(a))[0] ?? null;
   return {
-    thread, state: state ?? {}, current, records,
-    summary: { name, ...outcome, turnCount: records.length, updatedAt },
+    thread, state: state ?? {}, current, records, activeAlive,
+    summary: { name, ...outcome, turnCount: records.length, updatedAt, busy: threadIsBusy(thread, state ?? {}, pidIsAlive) },
   };
 }
 
@@ -502,19 +510,33 @@ export function readThread(conversationId, name, options = {}) {
     const modelInfo = readAvailableModels(options).find((item) => item.slug === model);
     if (modelInfo?.contextWindow) context.contextWindow = modelInfo.contextWindow;
   }
+  const activeRun = isRecord(snapshot.state.activeRun) ? snapshot.state.activeRun : null;
+  const { activeAlive } = snapshot;
+  const transport = activeAlive ? asText(activeRun.transport) : asText(snapshot.state.transport);
+  const activeRunId = activeAlive ? asText(activeRun.runId) : null;
+  const activeMode = activeRunId
+    ? asText(activeRun.mode ?? snapshot.current?.history.started?.mode ?? snapshot.state.mode)
+    : null;
+  const canSteer = Boolean(activeRunId && activeRun.transport === "app-server" && activeRun.canSteer && asText(activeRun.turnId));
+  const canInterrupt = Boolean(activeRun?.canInterrupt === true && activeRunId);
   return {
     ...snapshot.summary,
     sessionId,
     model,
     effort,
     mode: asText(snapshot.state.mode),
+    transport,
     cwd,
     cwdName: cwd ? basename(cwd) : null,
     gitBranch,
     context,
+    activeRunId,
+    activeMode,
     canResume: hasResumeState(snapshot.state),
-    busy: threadIsBusy(snapshot.thread, snapshot.state, options.pidIsAlive ?? isPidAlive),
+    canSteer,
+    canInterrupt,
     lastRunId: lastPersistedRunId(snapshot.state),
+    queued: readQueuedItems(snapshot.thread),
     turns: records,
   };
 }
@@ -558,6 +580,8 @@ function discardRequest(path) {
 }
 
 const sendError = (status, code, error) => ({ status, ok: false, code, error });
+const fullAccessUnconfirmed = () =>
+  sendError(400, "full_access_unconfirmed", "Confirm full access before submitting this message.");
 
 export function augmentRunnerPath(basePath = process.env.PATH ?? "", platform = process.platform, homeDir = homedir()) {
   if (platform === "win32") return basePath;
@@ -911,11 +935,12 @@ export async function sendToThread(conversationId, threadName, payload, options 
   if (!isValidConversationId(conversationId) || !isValidThreadSlug(threadName)) {
     return sendError(400, "invalid_input", "A valid conversation and thread are required.");
   }
-  const { prompt, mode, model, effort, expectedLastRunId } = isRecord(payload) ? { ...payload } : {};
+  const { prompt, mode, model, effort, expectedLastRunId, fullAccessConfirmed } = isRecord(payload) ? { ...payload } : {};
   if (typeof prompt !== "string" || !prompt.trim() || Buffer.byteLength(prompt, "utf8") > MAX_PROMPT_BYTES) {
     return sendError(400, "invalid_input", "Enter a message of up to 256 KiB.");
   }
   if (!SEND_MODES.has(mode)) return sendError(400, "invalid_input", "Select a valid execution mode.");
+  if (mode === FULL_ACCESS_MODE && fullAccessConfirmed !== true) return fullAccessUnconfirmed();
   if (model !== undefined && (typeof model !== "string" || !MODEL_SLUG.test(model))) {
     return sendError(400, "invalid_input", "Select a valid Codex model.");
   }
@@ -952,6 +977,7 @@ export async function sendToThread(conversationId, threadName, payload, options 
   }
 
   const env = { ...process.env, PATH: augmentRunnerPath(process.env.PATH), ELECTRON_RUN_AS_NODE: "1" };
+  if (options.trustedAuthDir) env.CODEX_RUNNER_TRUSTED_AUTH_DIR = resolve(options.trustedAuthDir);
   delete env.NODE_OPTIONS;
   delete env.ANTIGRAVITY_SIDECAR_UI_TOKEN;
   delete env.ANTIGRAVITY_CSRF_TOKEN;
@@ -970,18 +996,10 @@ export async function sendToThread(conversationId, threadName, payload, options 
     ...(model !== undefined ? { model } : {}),
     ...(effort !== undefined ? { effort } : {}),
     ...(expectedLastRunId !== undefined ? { expectedLastRunId } : {}),
+    ...(state.skipGitRepoCheck === true ? { skipGitRepoCheck: true } : {}),
     stateFile, outputFile, eventsFile, prompt,
   };
-  let fd;
-  try {
-    fd = openSync(requestFile, "wx", 0o600);
-    try {
-      writeFileSync(fd, JSON.stringify(request) + "\n");
-    } finally {
-      closeSync(fd);
-    }
-  } catch {
-    if (fd !== undefined) discardRequest(requestFile);
+  if (!writeAtomicJson(requestFile, request)) {
     return sendError(500, "write_failed", "Could not save your Codex message.");
   }
 
@@ -995,8 +1013,17 @@ export async function sendToThread(conversationId, threadName, payload, options 
       cwd: state.cwd, detached: true, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, env,
     });
     if (child instanceof ChildProcess) {
-      child.once("close", releaseLaunch);
+      let accepted = false;
+      child.once("close", () => {
+        releaseLaunch();
+        if (!options.disableAutoDispatch) {
+          setImmediate(() => {
+            if (accepted) void dispatchOldestQueued(conversationId, threadName, options, "completed");
+          });
+        }
+      });
       const outcome = await waitForRunnerAcceptance(child, acceptTimeoutMs);
+      accepted = outcome.accepted;
       if (!outcome.accepted) {
         releaseLaunch();
         discardRequest(requestFile);
@@ -1018,6 +1045,396 @@ export async function sendToThread(conversationId, threadName, payload, options 
     return sendError(500, "spawn_failed", "Could not start the Codex runner.");
   }
   return { status: 200, ok: true, stem, requestFile, outputFile, eventsFile };
+}
+
+function ensurePrivateSubdir(thread, subName) {
+  const dir = join(thread.dir, subName);
+  const existing = stat(dir);
+  if (existing) {
+    return existing.isDirectory() && canonicalPath(dir) === dir ? dir : null;
+  }
+  try {
+    mkdirSync(dir, { mode: 0o700 });
+  } catch (err) {
+    if (err?.code !== "EEXIST") return null;
+  }
+  return stat(dir)?.isDirectory() && canonicalPath(dir) === dir ? dir : null;
+}
+
+function writeAtomicJson(filePath, payload) {
+  const tmpPath = join(dirname(filePath), `.tmp-${process.pid}-${randomBytes(6).toString("hex")}.json`);
+  let created = false;
+  try {
+    const fd = openSync(tmpPath, "wx", 0o600);
+    created = true;
+    try {
+      writeFileSync(fd, JSON.stringify(payload) + "\n", "utf8");
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(tmpPath, filePath);
+    return true;
+  } catch {
+    if (created) discardRequest(tmpPath);
+    return false;
+  }
+}
+
+function queueFileNames(thread) {
+  const queueDir = join(thread.dir, "queue");
+  const info = stat(queueDir);
+  if (!info?.isDirectory() || canonicalPath(queueDir) !== queueDir) return [];
+  return directoryEntries(queueDir).filter((entry) => entry.isFile()).map((entry) => entry.name);
+}
+
+const isQueuedFile = (name) => name.endsWith(".json") && QUEUE_ID_RE.test(name.slice(0, -5));
+
+function readQueuedItems(thread) {
+  const items = [];
+  for (const name of queueFileNames(thread).filter(isQueuedFile).sort()) {
+    const id = name.slice(0, -5);
+    const parsed = parseObject(readText(thread, join("queue", name)));
+    if (!parsed || typeof parsed.prompt !== "string" || !parsed.prompt.trim()) continue;
+    items.push({
+      id,
+      prompt: parsed.prompt,
+      mode: asText(parsed.mode) ?? "auto-review",
+      model: asText(parsed.model),
+      effort: asText(parsed.effort),
+      promptSource: asText(parsed.promptSource) ?? "panel_user",
+      createdAt: asText(parsed.createdAt),
+    });
+  }
+  return items;
+}
+
+async function waitForControlAck(thread, id, timeoutMs = CONTROL_ACK_TIMEOUT_MS) {
+  const rel = join("control", `ack-${id}.json`);
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() <= deadline) {
+    const checked = checkedFile(thread, rel);
+    if (checked) {
+      const parsed = parseObject(readCheckedText(checked));
+      discardRequest(checked.path);
+      if (parsed) return parsed;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  }
+  return null;
+}
+
+function controlTimeout(file, id, action, message) {
+  try {
+    // An atomic unlink distinguishes a pending inbox file from one the runner already consumed.
+    unlinkSync(file);
+  } catch (error) {
+    if (error.code === "ENOENT") {
+      return {
+        ...sendError(504, action + "_uncertain", "Operation was delivered to Codex but timed out waiting for confirmation."),
+        uncertain: true, id,
+      };
+    }
+  }
+  return sendError(409, action + "_timeout", message);
+}
+
+function validRunId(value) {
+  return typeof value === "string" && Boolean(value.trim());
+}
+
+const invalidRunId = () => sendError(400, "invalid_input", "A valid expected run ID is required.");
+const runChanged = () => sendError(409, "run_changed", "Active run changed; refresh and retry.");
+
+export async function steerThread(conversationId, threadName, payload, options = {}) {
+  if (!isValidConversationId(conversationId) || !isValidThreadSlug(threadName)) {
+    return sendError(400, "invalid_input", "A valid conversation and thread are required.");
+  }
+  const { prompt, expectedRunId } = isRecord(payload) ? payload : {};
+  if (typeof prompt !== "string" || !prompt.trim() || Buffer.byteLength(prompt, "utf8") > MAX_PROMPT_BYTES) {
+    return sendError(400, "invalid_input", "Enter a message of up to 256 KiB.");
+  }
+  if ((options.requireExpectedRunId || expectedRunId !== undefined) && !validRunId(expectedRunId)) return invalidRunId();
+  const root = findScratchRoot(conversationId, options);
+  const thread = root && findThread(root, threadName);
+  if (!thread) return sendError(404, "not_found", "Codex thread was not found.");
+  const state = parseObject(readText(thread, "state.json"));
+  const active = isRecord(state?.activeRun) ? state.activeRun : null;
+  const pidIsAlive = options.pidIsAlive ?? isPidAlive;
+  if (expectedRunId !== undefined && active?.runId !== expectedRunId) return runChanged();
+  if (!active || !asText(active.runId) || !ownerIsAlive(active, pidIsAlive)) {
+    return sendError(409, "not_running", "Codex is not currently running on this thread.");
+  }
+  if (active.transport !== "app-server" || !active.canSteer || !asText(active.turnId)) {
+    return sendError(409, "steer_unsupported", "Active turn cannot be steered mid-turn; queue or stop instead.");
+  }
+  const controlDir = ensurePrivateSubdir(thread, "control");
+  if (!controlDir) return sendError(500, "control_unavailable", "Control directory is unavailable.");
+
+  const id = `${Date.now()}-${randomBytes(4).toString("hex")}`;
+  const steerFile = join(controlDir, `steer-${id}.json`);
+  if (!writeAtomicJson(steerFile, {
+    id,
+    runId: active.runId,
+    prompt,
+    promptSource: "panel_user",
+    createdAt: new Date().toISOString(),
+  })) {
+    return sendError(500, "write_failed", "Could not deliver your steer message.");
+  }
+
+  const ack = await waitForControlAck(thread, id, options.ackTimeoutMs ?? CONTROL_ACK_TIMEOUT_MS);
+  if (!ack) {
+    return controlTimeout(steerFile, id, "steer", "Active Codex runner did not acknowledge the steer message.");
+  }
+  if (!ack.ok) {
+    return sendError(409, asText(ack.code) ?? "steer_failed", asText(ack.error) ?? "Could not steer the active turn.");
+  }
+  return { status: 200, ok: true, id, turnId: asText(ack.turnId) ?? asText(active.turnId) };
+}
+
+export async function interruptThread(conversationId, threadName, options = {}) {
+  if (!isValidConversationId(conversationId) || !isValidThreadSlug(threadName)) {
+    return sendError(400, "invalid_input", "A valid conversation and thread are required.");
+  }
+  const { expectedRunId, requireExpectedRunId } = options;
+  if ((requireExpectedRunId || expectedRunId !== undefined) && !validRunId(expectedRunId)) return invalidRunId();
+  const root = findScratchRoot(conversationId, options);
+  const thread = root && findThread(root, threadName);
+  if (!thread) return sendError(404, "not_found", "Codex thread was not found.");
+  const state = parseObject(readText(thread, "state.json"));
+  const active = isRecord(state?.activeRun) ? state.activeRun : null;
+  const pidIsAlive = options.pidIsAlive ?? isPidAlive;
+  if (expectedRunId !== undefined && active?.runId !== expectedRunId) return runChanged();
+  if (!active || !asText(active.runId) || !ownerIsAlive(active, pidIsAlive)) {
+    return sendError(409, "not_running", "Codex is not currently running on this thread.");
+  }
+  if (active.canInterrupt !== true) {
+    return sendError(409, "interrupt_unsupported", "Active Codex run does not support graceful interruption.");
+  }
+  const controlDir = ensurePrivateSubdir(thread, "control");
+  if (!controlDir) return sendError(500, "control_unavailable", "Control directory is unavailable.");
+
+  const id = `${Date.now()}-${randomBytes(4).toString("hex")}`;
+  const interruptFile = join(controlDir, `interrupt-${id}.json`);
+  if (!writeAtomicJson(interruptFile, {
+    id,
+    runId: active.runId,
+    createdAt: new Date().toISOString(),
+  })) {
+    return sendError(500, "write_failed", "Could not send interrupt signal.");
+  }
+
+  const ack = await waitForControlAck(thread, id, options.ackTimeoutMs ?? INTERRUPT_ACK_TIMEOUT_MS);
+  if (!ack) {
+    return controlTimeout(interruptFile, id, "interrupt", "Active Codex runner did not acknowledge the interrupt request.");
+  }
+  if (!ack.ok) {
+    return sendError(409, asText(ack.code) ?? "interrupt_failed", asText(ack.error) ?? "Could not interrupt the active turn.");
+  }
+  return { status: 200, ok: true, id };
+}
+
+const sha256 = (value) => createHash("sha256").update(value).digest("hex");
+
+function trustedAuthPath(thread, id, options, create = false) {
+  const dir = options.trustedAuthDir || process.env.CODEX_RUNNER_TRUSTED_AUTH_DIR ||
+    join(homedir(), ".gemini", "config", "plugin-data", "codex-as-subagent", "full-access-queue");
+  if (create) {
+    try {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+    } catch {
+      return null;
+    }
+  }
+  if (!stat(dir)?.isDirectory()) return null;
+  const canonicalDir = canonicalPath(dir);
+  return canonicalDir && join(canonicalDir, sha256(`${thread.dir}:${id}`) + ".json");
+}
+
+function clearQueuedAuthorization(thread, id, options) {
+  const path = trustedAuthPath(thread, id, options);
+  if (path) discardRequest(path);
+}
+
+function hasQueuedAuthorization(thread, id, item, options) {
+  const path = trustedAuthPath(thread, id, options);
+  const info = path && stat(path);
+  if (!info?.isFile() || info.nlink !== 1 || canonicalPath(path) !== path) return false;
+  const auth = parseObject(readCheckedText({ path, info }));
+  return Boolean(auth && item.id === id && auth.id === id && auth.threadDir === thread.dir && auth.mode === FULL_ACCESS_MODE &&
+    auth.promptSha256 === sha256(item.prompt) && auth.createdAt === item.createdAt && Date.parse(auth.expiresAt) > Date.now());
+}
+
+async function dispatchOldestQueued(conversationId, threadName, options, requiredStatus) {
+  const root = findScratchRoot(conversationId, options);
+  const thread = root && findThread(root, threadName);
+  if (!thread) return null;
+  const state = parseObject(readText(thread, "state.json"));
+  const pidIsAlive = options.pidIsAlive ?? isPidAlive;
+  if (!hasResumeState(state) || (requiredStatus && state.status !== requiredStatus) || threadIsBusy(thread, state, pidIsAlive)) {
+    return null;
+  }
+
+  const names = queueFileNames(thread);
+  // A runner may have handed the previous item to a child that has yet to acquire the run lock.
+  if (names.some((name) => name.startsWith(QUEUE_CLAIM_PREFIX) && isQueuedFile(name.slice(QUEUE_CLAIM_PREFIX.length)))) {
+    return null;
+  }
+  const [name] = names.filter(isQueuedFile).sort();
+  if (!name) return null;
+  const queueFile = checkedFile(thread, join("queue", name));
+  if (!queueFile) return null;
+  const id = name.slice(0, -5);
+  const claimed = join("queue", QUEUE_CLAIM_PREFIX + name);
+  const claimedPath = join(thread.dir, claimed);
+  try {
+    renameSync(queueFile.path, claimedPath);
+  } catch {
+    return null;
+  }
+
+  let started = false;
+  try {
+    const item = parseObject(readText(thread, claimed));
+    if (!item || typeof item.prompt !== "string" || !item.prompt.trim()) return null;
+    const result = await sendToThread(conversationId, threadName, {
+      prompt: item.prompt,
+      mode: SEND_MODES.has(item.mode) ? item.mode : "auto-review",
+      model: asText(item.model) ?? undefined,
+      effort: asText(item.effort) ?? undefined,
+      expectedLastRunId: lastPersistedRunId(state),
+      fullAccessConfirmed: item.mode === FULL_ACCESS_MODE && hasQueuedAuthorization(thread, id, item, options),
+    }, options);
+    started = result.ok;
+    return started ? id : null;
+  } finally {
+    if (started) {
+      discardRequest(claimedPath);
+      clearQueuedAuthorization(thread, id, options);
+    } else {
+      try {
+        renameSync(claimedPath, queueFile.path);
+      } catch {
+        // The thread may have been removed while the runner was starting.
+      }
+    }
+  }
+}
+
+export async function enqueueThreadMessage(conversationId, threadName, payload, options = {}) {
+  if (!isValidConversationId(conversationId) || !isValidThreadSlug(threadName)) {
+    return sendError(400, "invalid_input", "A valid conversation and thread are required.");
+  }
+  const { prompt, mode, model, effort, fullAccessConfirmed } = isRecord(payload) ? { ...payload } : {};
+  if (typeof prompt !== "string" || !prompt.trim() || Buffer.byteLength(prompt, "utf8") > MAX_PROMPT_BYTES) {
+    return sendError(400, "invalid_input", "Enter a message of up to 256 KiB.");
+  }
+  if (!SEND_MODES.has(mode)) return sendError(400, "invalid_input", "Select a valid execution mode.");
+  if (mode === FULL_ACCESS_MODE && fullAccessConfirmed !== true) return fullAccessUnconfirmed();
+  if (model !== undefined && (typeof model !== "string" || !MODEL_SLUG.test(model))) {
+    return sendError(400, "invalid_input", "Select a valid Codex model.");
+  }
+  if (effort !== undefined && !SEND_EFFORTS.has(effort)) {
+    return sendError(400, "invalid_input", "Select a valid reasoning effort.");
+  }
+
+  const root = findScratchRoot(conversationId, options);
+  const thread = root && findThread(root, threadName);
+  if (!thread) return sendError(404, "not_found", "Codex thread was not found.");
+  const state = parseObject(readText(thread, "state.json"));
+  const pidIsAlive = options.pidIsAlive ?? isPidAlive;
+  const busy = Boolean(state && threadIsBusy(thread, state, pidIsAlive));
+  if (!busy && !hasResumeState(state)) {
+    return sendError(400, "unbound", "Thread has no active Codex session to resume.");
+  }
+  const existingQueue = readQueuedItems(thread);
+  if (existingQueue.length >= MAX_QUEUED_ITEMS) {
+    return sendError(409, "queue_full", `At most ${MAX_QUEUED_ITEMS} queued messages are allowed per thread.`);
+  }
+
+  const queueDir = ensurePrivateSubdir(thread, "queue");
+  if (!queueDir) return sendError(500, "queue_unavailable", "Queue directory is unavailable.");
+
+  lastQueueTs = Math.max(Date.now(), lastQueueTs + 1);
+  const id = `q-${lastQueueTs}-${randomBytes(4).toString("hex")}`;
+  const item = {
+    id,
+    prompt,
+    mode,
+    ...(model !== undefined ? { model } : {}),
+    ...(effort !== undefined ? { effort } : {}),
+    promptSource: "panel_user",
+    createdAt: new Date().toISOString(),
+  };
+  let authPath;
+  if (mode === FULL_ACCESS_MODE) {
+    authPath = trustedAuthPath(thread, id, options, true);
+    if (!authPath || !writeAtomicJson(authPath, {
+      id, threadDir: thread.dir, mode, promptSha256: sha256(prompt), createdAt: item.createdAt,
+      expiresAt: new Date(Date.now() + FULL_ACCESS_AUTH_TTL_MS).toISOString(),
+    })) {
+      return sendError(500, "write_failed", "Could not authorize full access for the queued message.");
+    }
+  }
+  const queueFile = join(queueDir, `${id}.json`);
+  if (!writeAtomicJson(queueFile, item)) {
+    if (authPath) discardRequest(authPath);
+    return sendError(500, "write_failed", "Could not queue your Codex message.");
+  }
+
+  const dispatchedId = options.disableAutoDispatch ? null : await dispatchOldestQueued(conversationId, threadName, options);
+  return { status: 200, ok: true, dispatched: dispatchedId === id, item };
+}
+
+export function removeQueuedMessage(conversationId, threadName, payload, options = {}) {
+  if (!isValidConversationId(conversationId) || !isValidThreadSlug(threadName)) {
+    return sendError(400, "invalid_input", "A valid conversation and thread are required.");
+  }
+  const id = isRecord(payload) ? asText(payload.id) : null;
+  if (!id || !QUEUE_ID_RE.test(id)) {
+    return sendError(400, "invalid_input", "Invalid queued message ID.");
+  }
+  const root = findScratchRoot(conversationId, options);
+  const thread = root && findThread(root, threadName);
+  if (!thread) return sendError(404, "not_found", "Codex thread was not found.");
+  const checked = checkedFile(thread, join("queue", `${id}.json`));
+  if (!checked) return sendError(404, "not_found", "Queued message was already sent or removed.");
+  try {
+    unlinkSync(checked.path);
+  } catch {
+    return sendError(404, "not_found", "Queued message was already sent or removed.");
+  }
+  clearQueuedAuthorization(thread, id, options);
+  return { status: 200, ok: true, id };
+}
+
+export function deleteThread(conversationId, threadName, options = {}) {
+  if (!isValidConversationId(conversationId) || !isValidThreadSlug(threadName)) {
+    return sendError(400, "invalid_input", "A valid conversation and thread are required.");
+  }
+  const root = findScratchRoot(conversationId, options);
+  const thread = root && findThread(root, threadName);
+  if (!thread || !stat(thread.dir)?.isDirectory() || canonicalPath(thread.dir) !== thread.dir || dirname(thread.dir) !== root.dir) {
+    return sendError(404, "not_found", "Codex thread was not found.");
+  }
+  const state = parseObject(readText(thread, "state.json")) ?? {};
+  if (threadIsBusy(thread, state, options.pidIsAlive ?? isPidAlive)) {
+    return sendError(409, "busy", "Thread is currently running. Stop it before closing.");
+  }
+  for (const name of queueFileNames(thread)) {
+    const unclaimed = name.startsWith(QUEUE_CLAIM_PREFIX) ? name.slice(QUEUE_CLAIM_PREFIX.length) : name;
+    if (isQueuedFile(unclaimed)) clearQueuedAuthorization(thread, unclaimed.slice(0, -5), options);
+  }
+  try {
+    rmSync(thread.dir, { recursive: true, force: false });
+  } catch (error) {
+    if (error.code === "ENOENT") return sendError(404, "not_found", "Codex thread was not found.");
+    return sendError(500, "delete_failed", "Could not delete the Codex thread.");
+  }
+  for (const [key, { path }] of artifactCache) {
+    if (path === thread.dir || path.startsWith(thread.dir + sep)) evictFile(key);
+  }
+  return { status: 200, ok: true, thread: threadName };
 }
 
 export function registerAssetRoutes(app, Response, dir) {
@@ -1062,6 +1479,34 @@ export function registerSendRoute(app, Response, options) {
   }, "POST");
 }
 
+export function registerControlRoutes(app, Response, options) {
+  app.api("/api/steer", async (data) => {
+    const { conversationId, thread, ...payload } = { ...data };
+    const { status, ...body } = await steerThread(conversationId, thread, payload, { ...options, requireExpectedRunId: true });
+    return new Response(JSON.stringify(body), { status, contentType: "application/json" });
+  }, "POST");
+  app.api("/api/interrupt", async (data) => {
+    const { conversationId, thread, expectedRunId } = { ...data };
+    const { status, ...body } = await interruptThread(conversationId, thread, { ...options, expectedRunId, requireExpectedRunId: true });
+    return new Response(JSON.stringify(body), { status, contentType: "application/json" });
+  }, "POST");
+  app.api("/api/queue/add", async (data) => {
+    const { conversationId, thread, ...payload } = { ...data };
+    const { status, ...body } = await enqueueThreadMessage(conversationId, thread, payload, options);
+    return new Response(JSON.stringify(body), { status, contentType: "application/json" });
+  }, "POST");
+  app.api("/api/queue/remove", (data) => {
+    const { conversationId, thread, ...payload } = { ...data };
+    const { status, ...body } = removeQueuedMessage(conversationId, thread, payload, options);
+    return new Response(JSON.stringify(body), { status, contentType: "application/json" });
+  }, "POST");
+  app.api("/api/thread/delete", (data) => {
+    const { conversationId, thread } = { ...data };
+    const { status, ...body } = deleteThread(conversationId, thread, options);
+    return new Response(JSON.stringify(body), { status, contentType: "application/json" });
+  }, "POST");
+}
+
 const filename = fileURLToPath(import.meta.url);
 const defaultRunnerPath = resolve(dirname(filename), "..", "..", "skills", "codex-subagent", "scripts", "codex-runner.mjs");
 const isDirectEntry = Boolean(process.argv[1]) &&
@@ -1085,5 +1530,6 @@ if (isDirectEntry) {
   registerAssetRoutes(app, Response, dir);
   registerViewerRoutes(app);
   registerSendRoute(app, Response);
+  registerControlRoutes(app, Response);
   app.run();
 }

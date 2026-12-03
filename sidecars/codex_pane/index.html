@@ -21,10 +21,21 @@
     <div id="transcript"></div>
   </main>
   <form id="composer" class="composer" aria-label="Direct message to Codex" hidden>
+    <div id="queue-tray" class="queue-tray" aria-label="Queued follow-up messages" hidden></div>
     <div class="composer-field">
+      <div id="queue-edit" class="queue-edit" hidden>
+        <span>Editing queued message</span>
+        <button id="queue-edit-cancel" type="button">Cancel</button>
+      </div>
       <textarea id="composer-prompt" rows="1" aria-label="Message Codex"></textarea>
+      <div id="full-access-confirm" class="full-access-confirm" hidden>
+        <span>Full access lets Codex run outside its sandbox.</span>
+        <button id="full-access-cancel" type="button">Cancel</button>
+        <button id="full-access-submit" type="button">Confirm</button>
+      </div>
       <div class="composer-actions">
         <div class="composer-controls">
+          <span id="next-turn-label" class="next-turn-label" hidden>Next turn</span>
           <span class="select-pill">
             <select id="composer-model" aria-label="Model">
               <option value="gpt-6.2-sol" selected>GPT-6.2-Sol</option>
@@ -59,6 +70,8 @@
             <button id="context-btn" class="context-pill" type="button" aria-expanded="false" aria-controls="context-popover" aria-label="Context usage"></button>
             <div id="context-popover" class="context-popover" role="region" aria-label="Session context details" hidden></div>
           </div>
+          <button id="composer-stop" class="composer-secondary composer-stop" type="button" hidden>Stop</button>
+          <button id="composer-queue" class="composer-secondary" type="button" hidden>Queue</button>
           <kbd id="composer-shortcut" aria-hidden="true"></kbd>
           <button id="composer-submit" class="composer-submit" type="submit" disabled>Send</button>
         </div>

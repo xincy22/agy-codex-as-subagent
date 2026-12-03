@@ -458,6 +458,9 @@ function buildTimelineSegments(activity, errors, finalReply) {
     if (item?.kind === "agent_message" && typeof item.text === "string" && item.text.trim()) {
       currentGroup = null;
       segments.push({ type: "message", key: "msg-" + (item.itemId ?? item.seq ?? i), item });
+    } else if (item?.kind === "user_steer" && typeof item.text === "string" && item.text.trim()) {
+      currentGroup = null;
+      segments.push({ type: "steer", key: "steer-" + (item.itemId ?? item.seq ?? i), item });
     } else {
       if (!currentGroup) {
         currentGroup = { type: "steps", key: "grp-" + (item?.itemId ?? item?.seq ?? i), items: [], errors: [] };
@@ -502,11 +505,32 @@ async function postJson(path, data) {
   return response.json();
 }
 
-function sendMessage(conversationId, thread, prompt, mode, expectedLastRunId, model, effort) {
+function sendMessage(conversationId, thread, prompt, mode, expectedLastRunId, model, effort, fullAccessConfirmed) {
   const body = { conversationId, thread, prompt, mode, expectedLastRunId };
   if (model) body.model = model;
   if (effort) body.effort = effort;
+  if (fullAccessConfirmed === true) body.fullAccessConfirmed = true;
   return postJson("/api/send", body);
+}
+
+function steerMessage(conversationId, thread, prompt, expectedRunId) {
+  return postJson("/api/steer", { conversationId, thread, prompt, expectedRunId });
+}
+
+function interruptRun(conversationId, thread, expectedRunId) {
+  return postJson("/api/interrupt", { conversationId, thread, expectedRunId });
+}
+
+function queueMessage(conversationId, thread, prompt, mode, model, effort, fullAccessConfirmed) {
+  const body = { conversationId, thread, prompt, mode };
+  if (model) body.model = model;
+  if (effort) body.effort = effort;
+  if (fullAccessConfirmed === true) body.fullAccessConfirmed = true;
+  return postJson("/api/queue/add", body);
+}
+
+function unqueueMessage(conversationId, thread, id) {
+  return postJson("/api/queue/remove", { conversationId, thread, id });
 }
 
 function safeComposerMode(mode) {
@@ -571,10 +595,19 @@ function startPane() {
   const placeholder = document.getElementById("placeholder");
   const notice = document.getElementById("notice");
   const composer = document.getElementById("composer");
+  const queueTray = document.getElementById("queue-tray");
+  const queueEdit = document.getElementById("queue-edit");
+  const queueEditCancel = document.getElementById("queue-edit-cancel");
+  const fullAccessConfirm = document.getElementById("full-access-confirm");
+  const fullAccessSubmit = document.getElementById("full-access-submit");
+  const fullAccessCancel = document.getElementById("full-access-cancel");
+  const nextTurnLabel = document.getElementById("next-turn-label");
   const composerPrompt = document.getElementById("composer-prompt");
   const composerModel = document.getElementById("composer-model");
   const composerEffort = document.getElementById("composer-effort");
   const composerMode = document.getElementById("composer-mode");
+  const composerStop = document.getElementById("composer-stop");
+  const composerQueue = document.getElementById("composer-queue");
   const composerSubmit = document.getElementById("composer-submit");
   const composerShortcut = document.getElementById("composer-shortcut");
   const contextWrap = document.getElementById("context-wrap");
@@ -587,7 +620,12 @@ function startPane() {
   const buttons = new Map();
   const views = new Map();
   const drafts = new Map();
+  const composerModes = new Map();
+  const editingQueue = new Map();
+  const pendingQueueEdits = new Map();
   const sending = new Map();
+  const stoppingThreads = new Set();
+  const deletingThreads = new Set();
   const effortLabels = new Map([
     ["low", "Low"], ["medium", "Medium"], ["high", "High"],
     ["xhigh", "XHigh"], ["max", "Max"], ["ultra", "Ultra"],
@@ -599,18 +637,19 @@ function startPane() {
   let availableModels = [];
   let modelsFingerprint = "";
   let selected = null;
+  let pickerRevision = 0;
   let currentConversation;
   let visibleView = null;
   let headerFingerprint = "";
   let contextFingerprint = "";
+  let queueFingerprint = "";
   let contextOpen = false;
   let timer;
   let noticeTimer;
   let polling = false;
   let refreshPending = false;
-  let modeChosen = false;
-  let modelChosen = false;
-  let effortChosen = false;
+  let deleteConfirmation = null;
+  let fullAccessAction = null;
 
   function element(tag, className, text) {
     const node = document.createElement(tag);
@@ -653,6 +692,9 @@ function startPane() {
   new MutationObserver(syncScheme).observe(document.documentElement, { attributes: true, attributeFilter: ["style"] });
 
   const conversationId = () => window.sidecar?.conversationId || params.get("conversationId") || "";
+  const threadKey = (id, name) => id + ":" + name;
+  const selectedKey = () => threadKey(currentConversation, selected);
+  const isViewing = (id, name) => id === currentConversation && id === conversationId() && name === selected;
   const statusLabel = (status) => statusLabels.get(status) ?? "Unknown";
   const line = (text, limit) => text.length > limit ? text.slice(0, limit - 1) + "…" : text;
 
@@ -681,8 +723,7 @@ function startPane() {
     if (wasNearBottom) viewport.scrollTop = viewport.scrollHeight;
   }
 
-  function syncModelOptions(models, currentModel) {
-    if (Array.isArray(models) && models.length) availableModels = models;
+  function syncModelOptions(currentModel) {
     const base = availableModels.length ? availableModels : [
       { slug: "gpt-6.2-sol", label: "GPT-6.2-Sol", efforts: ["low", "medium", "high", "xhigh", "max", "ultra"] },
       { slug: "gpt-6.2-astra", label: "GPT-6.2-Astra", efforts: ["low", "medium", "high", "xhigh", "max", "ultra"] },
@@ -703,15 +744,14 @@ function startPane() {
       }));
       if (prev && merged.some((m) => m.slug === prev)) composerModel.value = prev;
     }
-    return merged;
   }
 
-  function syncEffortOptions(modelSlug, preferredEffort) {
+  function syncEffortOptions(modelSlug, preferredEffort, chosenEffort) {
     const info = availableModels.find((m) => m.slug === modelSlug);
-    const levels = Array.isArray(info?.efforts) && info.efforts.length
+    let levels = Array.isArray(info?.efforts) && info.efforts.length
       ? info.efforts
       : ["low", "medium", "high", "xhigh", "max", "ultra"];
-    const current = composerEffort.value;
+    if (chosenEffort && !levels.includes(chosenEffort)) levels = [...levels, chosenEffort];
     const existing = [...composerEffort.options].map((o) => o.value).join(",");
     if (existing !== levels.join(",")) {
       composerEffort.replaceChildren(...levels.map((level) => {
@@ -720,7 +760,7 @@ function startPane() {
         return opt;
       }));
     }
-    const target = effortChosen ? current : (preferredEffort || "high");
+    const target = chosenEffort || preferredEffort || "high";
     composerEffort.value = levels.includes(target) ? target : (levels.includes("high") ? "high" : levels[0]);
   }
 
@@ -737,8 +777,18 @@ function startPane() {
   document.addEventListener("click", (event) => {
     if (contextOpen && !contextWrap.contains(event.target)) setContextOpen(false);
   });
+  document.addEventListener("click", (event) => {
+    if (deleteConfirmation && !deleteConfirmation.button.contains(event.target)) clearDeleteConfirmation();
+  }, true);
   document.addEventListener("keydown", (event) => {
-    if (contextOpen && event.key === "Escape") {
+    if (event.key !== "Escape") return;
+    if (deleteConfirmation) {
+      clearDeleteConfirmation();
+    } else if (fullAccessAction) {
+      fullAccessAction = null;
+      renderComposer();
+      composerPrompt.focus();
+    } else if (contextOpen) {
       setContextOpen(false);
       contextBtn.focus({ preventScroll: true });
     }
@@ -855,91 +905,299 @@ function startPane() {
     contextPopover.replaceChildren(...popNodes);
   }
 
+  function renderQueueTray(thread) {
+    const items = Array.isArray(thread?.queued) ? thread.queued : [];
+    const originConvId = currentConversation;
+    const originThread = thread?.name;
+    const fingerprint = JSON.stringify([originConvId, originThread, items]);
+    if (fingerprint === queueFingerprint) return;
+    queueFingerprint = fingerprint;
+
+    if (!items.length) {
+      queueTray.hidden = true;
+      queueTray.replaceChildren();
+      return;
+    }
+
+    const rows = items.map((item) => {
+      const row = element("div", "queue-item");
+      const badge = element("span", "queue-badge", "Queued");
+      const text = element("span", "queue-text", line(item.prompt.replace(/\s+/g, " ").trim(), 120));
+      text.title = item.prompt;
+
+      const actions = element("div", "queue-item-actions");
+      const editBtn = element("button", "queue-btn", "Edit");
+      editBtn.type = "button";
+      editBtn.title = "Move back into the input box to edit";
+      editBtn.addEventListener("click", async () => {
+        const key = threadKey(originConvId, originThread);
+        if (!isViewing(originConvId, originThread) || pendingQueueEdits.has(key)) return;
+        const edit = Symbol();
+        pendingQueueEdits.set(key, edit);
+        editBtn.disabled = true;
+        try {
+          await unqueueMessage(originConvId, originThread, item.id);
+          if (pendingQueueEdits.get(key) !== edit) return;
+          drafts.set(key, item.prompt);
+          composerModes.set(key, { mode: item.mode, model: item.model, effort: item.effort });
+          editingQueue.set(key, item);
+          if (isViewing(originConvId, originThread)) {
+            fullAccessAction = null;
+            composerPrompt.value = item.prompt;
+            growComposer();
+            renderComposer();
+            composerPrompt.focus();
+          }
+        } catch (error) {
+          if (isViewing(originConvId, originThread)) {
+            setNotice(error.status ? error.message : "Could not edit queued message.", true);
+          }
+        } finally {
+          if (pendingQueueEdits.get(key) === edit) pendingQueueEdits.delete(key);
+          editBtn.disabled = false;
+          requestRefresh();
+        }
+      });
+
+      const removeBtn = element("button", "queue-btn queue-btn-cancel", "×");
+      removeBtn.type = "button";
+      removeBtn.setAttribute("aria-label", "Cancel queued message");
+      removeBtn.title = "Remove from queue";
+      removeBtn.addEventListener("click", async () => {
+        if (!isViewing(originConvId, originThread)) return;
+        removeBtn.disabled = true;
+        try {
+          await unqueueMessage(originConvId, originThread, item.id);
+          if (isViewing(originConvId, originThread)) setNotice("Queued message removed", true);
+        } catch (error) {
+          if (isViewing(originConvId, originThread)) {
+            setNotice(error.status ? error.message : "Could not cancel queued message.", true);
+          }
+        } finally {
+          removeBtn.disabled = false;
+          requestRefresh();
+        }
+      });
+
+      actions.append(editBtn, removeBtn);
+      row.append(badge, text, actions);
+      return row;
+    });
+
+    queueTray.replaceChildren(...rows);
+    queueTray.hidden = false;
+  }
+
+  const threadBusy = (thread) => Boolean(thread?.busy || thread?.status === "running");
+
+  function composerAction(thread, key) {
+    if (editingQueue.has(key)) return "queue";
+    if (threadBusy(thread)) return thread.canSteer ? "steer" : "queue";
+    return "send";
+  }
+
   function renderComposer() {
     composer.hidden = !selected;
     if (!selected) {
       renderContextMeter(null);
+      renderQueueTray(null);
       return;
     }
     const thread = views.get(selected)?.thread;
     renderContextMeter(thread);
+    renderQueueTray(thread);
     const latestTurn = thread?.turns?.at(-1);
-    const busy = thread?.busy || thread?.status === "running";
-    const submitting = sending.has(selected);
+    const busy = threadBusy(thread);
+    const canInterrupt = Boolean(busy && thread?.canInterrupt);
+    const key = selectedKey();
+    const action = composerAction(thread, key);
+    const submitting = sending.has(key);
+    const stopping = stoppingThreads.has(key);
+    const editing = editingQueue.has(key);
+    const overrides = composerModes.get(key) ?? {};
     const canResume = Boolean(thread?.sessionId && thread.canResume);
-    const threadModel = thread?.model || latestTurn?.model || "gpt-6.2-sol";
+    const hasText = Boolean(composerPrompt.value.trim());
+    const model = overrides.model || thread?.model || latestTurn?.model || "gpt-6.2-sol";
     const threadEffort = thread?.effort || latestTurn?.effort || "high";
 
-    const models = syncModelOptions(null, threadModel);
-    if (!modelChosen && models.some((m) => m.slug === threadModel)) {
-      composerModel.value = threadModel;
+    syncModelOptions(model);
+    composerModel.value = model;
+    syncEffortOptions(model, threadEffort, overrides.effort);
+    composerMode.value = overrides.mode || safeComposerMode(thread?.mode ?? latestTurn?.mode);
+    nextTurnLabel.hidden = !busy;
+    queueEdit.hidden = !editing;
+    fullAccessConfirm.hidden = !fullAccessAction;
+    fullAccessSubmit.textContent = fullAccessAction === "queue" ? "Confirm Queue" : "Confirm Send";
+
+    composerPrompt.placeholder = action === "steer"
+      ? "Steer " + selected + " mid-turn, or queue for next…"
+      : action === "queue"
+        ? "Queue a follow-up for " + selected + "…"
+        : "Message " + selected + " directly…";
+
+    composerStop.hidden = !canInterrupt;
+    composerStop.disabled = stopping;
+    composerStop.textContent = stopping ? "Stopping…" : "Stop";
+    composerStop.title = "Interrupt the running Codex turn";
+
+    composerQueue.hidden = action !== "steer";
+    composerQueue.disabled = submitting || !hasText;
+    composerQueue.title = "Queue to run automatically after the current turn completes";
+
+    if (action === "steer") {
+      const activeMode = thread.activeMode || thread.mode;
+      const modeLabel = activeMode === "danger-full-access" ? "full-access" : activeMode;
+      composerSubmit.disabled = submitting || !hasText;
+      composerSubmit.textContent = submitting ? "Steering…" : "Steer" + (modeLabel ? " · " + modeLabel : "");
+      composerSubmit.title = "Inject guidance directly into the running Codex turn";
+    } else if (action === "queue") {
+      composerSubmit.disabled = submitting || !hasText || (!busy && !canResume);
+      composerSubmit.textContent = submitting ? "Queueing…" : "Queue";
+      composerSubmit.title = "Queue this message as a follow-up";
+    } else {
+      composerSubmit.disabled = !canResume || submitting || !hasText;
+      composerSubmit.textContent = submitting ? "Sending…" : "Send";
+      composerSubmit.title = thread && !canResume ? "Thread has no active Codex session to resume." : "";
     }
-    syncEffortOptions(composerModel.value, threadEffort);
-    if (!modeChosen) {
-      composerMode.value = safeComposerMode(thread?.mode ?? latestTurn?.mode);
-    }
-    composerSubmit.disabled = !canResume || busy || submitting || !composerPrompt.value.trim();
-    composerSubmit.textContent = busy ? "Running…" : submitting ? "Sending…" : "Send";
-    composerSubmit.title = busy ? "Codex is currently running on this thread."
-      : thread && !canResume ? "Thread has no active Codex session to resume." : "";
   }
 
   composerPrompt.addEventListener("input", () => {
-    if (selected) drafts.set(selected, composerPrompt.value);
+    if (selected) {
+      const key = selectedKey();
+      drafts.set(key, composerPrompt.value);
+      if (!composerPrompt.value.trim()) editingQueue.delete(key);
+    }
+    fullAccessAction = null;
     growComposer();
     renderComposer();
   });
+  function updateComposerSettings(settings) {
+    if (!selected) return;
+    const key = selectedKey();
+    composerModes.set(key, { ...composerModes.get(key), ...settings });
+    fullAccessAction = null;
+    renderComposer();
+  }
   composerModel.addEventListener("change", () => {
-    modelChosen = true;
-    syncEffortOptions(composerModel.value, composerEffort.value);
+    const model = composerModel.value;
+    const effort = composerModes.get(selectedKey())?.effort;
+    const supported = availableModels.find((item) => item.slug === model)?.efforts;
+    updateComposerSettings({ model, effort: supported?.length && !supported.includes(effort) ? undefined : effort });
   });
-  composerEffort.addEventListener("change", () => { effortChosen = true; });
-  composerMode.addEventListener("change", () => { modeChosen = true; });
+  composerEffort.addEventListener("change", () => updateComposerSettings({ effort: composerEffort.value }));
+  composerMode.addEventListener("change", () => updateComposerSettings({ mode: composerMode.value }));
+  queueEditCancel.addEventListener("click", () => {
+    editingQueue.delete(selectedKey());
+    fullAccessAction = null;
+    renderComposer();
+    composerPrompt.focus();
+  });
+  fullAccessCancel.addEventListener("click", () => {
+    fullAccessAction = null;
+    renderComposer();
+    composerPrompt.focus();
+  });
+  fullAccessSubmit.addEventListener("click", () => {
+    if (fullAccessAction) void submitComposer(fullAccessAction, true);
+    composerPrompt.focus();
+  });
   composerPrompt.addEventListener("keydown", (event) => {
     if (event.repeat || event.key !== "Enter" || event.isComposing || !(isMac ? event.metaKey : event.ctrlKey)) return;
     event.preventDefault();
     if (!composerSubmit.disabled) composer.requestSubmit();
   });
-  composer.addEventListener("submit", async (event) => {
-    event.preventDefault();
+
+  async function submitComposer(forceAction = null, fullAccessConfirmed = false) {
     const id = conversationId();
     const name = selected;
+    const key = threadKey(id, name);
     const thread = views.get(name)?.thread;
-    if (!thread || id !== currentConversation || composerSubmit.disabled) return;
+    if (!thread || id !== currentConversation || sending.has(key)) return;
     const prompt = composerPrompt.value;
+    if (!prompt.trim()) return;
+    const action = forceAction || composerAction(thread, key);
+    if (action === "send" && !(thread.sessionId && thread.canResume)) return;
+
     const mode = composerMode.value;
+    if (action !== "steer" && mode === "danger-full-access" && !fullAccessConfirmed) {
+      fullAccessAction = action;
+      renderComposer();
+      fullAccessSubmit.focus();
+      return;
+    }
+    fullAccessAction = null;
     const model = composerModel.value;
     const effort = composerEffort.value;
+    const edit = editingQueue.get(key);
     const submission = Symbol();
-    const isCurrent = () => id === currentConversation && id === conversationId() && sending.get(name) === submission;
-    drafts.set(name, prompt);
-    sending.set(name, submission);
+    const isCurrent = () => sending.get(key) === submission;
+    drafts.set(key, prompt);
+    sending.set(key, submission);
     renderComposer();
     try {
-      await sendMessage(id, name, prompt, mode, thread.lastRunId, model, effort);
+      let toast = "";
+      if (action === "steer") {
+        await steerMessage(id, name, prompt, thread.activeRunId);
+        toast = "Added to active turn";
+      } else if (action === "queue") {
+        const res = await queueMessage(id, name, prompt, mode, model, effort, fullAccessConfirmed);
+        toast = res?.dispatched ? "Turn started" : "Queued for next turn";
+      } else {
+        await sendMessage(id, name, prompt, mode, thread.lastRunId, model, effort, fullAccessConfirmed);
+        const latest = isCurrent() && id === currentConversation ? views.get(name)?.thread : null;
+        if (latest) latest.busy = true;
+      }
       if (!isCurrent()) return;
-      const latest = views.get(name)?.thread;
-      if (latest) latest.busy = true;
-      if (drafts.get(name) === prompt) {
-        drafts.delete(name);
-        if (selected === name && composerPrompt.value === prompt) {
+      if (editingQueue.get(key) === edit) editingQueue.delete(key);
+      if (drafts.get(key) === prompt) {
+        drafts.delete(key);
+        if (isViewing(id, name) && composerPrompt.value === prompt) {
           composerPrompt.value = "";
           growComposer();
         }
       }
-      delete notice.dataset.requestError;
-      setNotice("");
-    } catch (error) {
-      if (isCurrent()) {
+      if (isViewing(id, name)) {
         delete notice.dataset.requestError;
-        setNotice(error.status ? error.message : "Could not send your Codex message.", true);
+        setNotice(toast, Boolean(toast));
+      }
+    } catch (error) {
+      if (isCurrent() && isViewing(id, name)) {
+        delete notice.dataset.requestError;
+        setNotice(error.status ? error.message : "Could not deliver your Codex message.", true);
       }
     } finally {
       if (isCurrent()) {
-        sending.delete(name);
-        renderComposer();
+        sending.delete(key);
+        if (isViewing(id, name)) renderComposer();
         requestRefresh();
       }
+    }
+  }
+
+  composer.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void submitComposer(null);
+  });
+  composerQueue.addEventListener("click", () => {
+    if (!composerQueue.disabled) void submitComposer("queue");
+  });
+  composerStop.addEventListener("click", async () => {
+    const id = conversationId();
+    const name = selected;
+    const key = threadKey(id, name);
+    const thread = views.get(name)?.thread;
+    if (!thread?.canInterrupt || !thread.activeRunId || id !== currentConversation || stoppingThreads.has(key)) return;
+    stoppingThreads.add(key);
+    renderComposer();
+    try {
+      await interruptRun(id, name, thread.activeRunId);
+      if (isViewing(id, name)) setNotice("Interrupting turn…", true);
+    } catch (error) {
+      if (isViewing(id, name)) setNotice(error.status ? error.message : "Could not interrupt the active turn.", true);
+    } finally {
+      stoppingThreads.delete(key);
+      if (isViewing(id, name)) renderComposer();
+      requestRefresh();
     }
   });
 
@@ -1009,11 +1267,95 @@ function startPane() {
     threadMeta.hidden = !nodes.length;
   }
 
+  function renderThreadClose(name, button) {
+    const deleting = deletingThreads.has(threadKey(currentConversation, name));
+    const confirming = deleteConfirmation?.button === button;
+    button.disabled = deleting;
+    button.dataset.confirm = String(confirming);
+    button.textContent = deleting ? "…" : confirming ? "Delete?" : "×";
+    const label = (deleting ? "Deleting thread " : confirming ? "Delete thread " : "Close thread ") + name;
+    button.setAttribute("aria-label", label);
+    button.title = label;
+  }
+
+  function clearDeleteConfirmation() {
+    if (!deleteConfirmation) return;
+    const { name, button, timer } = deleteConfirmation;
+    deleteConfirmation = null;
+    clearTimeout(timer);
+    renderThreadClose(name, button);
+  }
+
+  async function closeThread(entry, event) {
+    event.stopPropagation();
+    const id = currentConversation;
+    const { thread, close } = entry;
+    const name = thread.name;
+    const key = threadKey(id, name);
+    if (id !== conversationId() || deletingThreads.has(key)) return;
+    if (threadBusy(thread) || (selected === name && threadBusy(views.get(name)?.thread))) {
+      clearDeleteConfirmation();
+      choose(name);
+      delete notice.dataset.requestError;
+      setNotice("Stop this thread before closing.");
+      requestRefresh();
+      return;
+    }
+    const confirmed = event.shiftKey || deleteConfirmation?.button === close;
+    clearDeleteConfirmation();
+    if (!confirmed) {
+      deleteConfirmation = { name, button: close, timer: setTimeout(clearDeleteConfirmation, 3500) };
+      renderThreadClose(name, close);
+      return;
+    }
+
+    const restoreFocus = document.activeElement === close;
+    deletingThreads.add(key);
+    renderThreadClose(name, close);
+    try {
+      await postJson("/api/thread/delete", { conversationId: id, thread: name });
+      drafts.delete(key);
+      composerModes.delete(key);
+      editingQueue.delete(key);
+      pendingQueueEdits.delete(key);
+      sending.delete(key);
+      stoppingThreads.delete(key);
+
+      if (id === currentConversation) {
+        pickerRevision++;
+        views.delete(name);
+        const tabs = [...picker.children].map((pill) => pill.dataset.thread);
+        const index = tabs.indexOf(name);
+        if (isViewing(id, name)) {
+          choose(tabs[index + 1] ?? tabs[index - 1] ?? null);
+          if (!selected) show(null, "No Codex threads in this conversation yet.");
+        }
+        renderPicker(tabs.filter((tab) => tab !== name).map((tab) => buttons.get(tab).thread));
+        if (id === conversationId()) setNotice("");
+      }
+    } catch (error) {
+      if (id === currentConversation && id === conversationId()) {
+        delete notice.dataset.requestError;
+        setNotice(error.status ? error.message : "Could not delete the Codex thread.");
+        if (error.code === "busy") choose(name);
+      }
+    } finally {
+      deletingThreads.delete(key);
+      const current = id === currentConversation && buttons.get(name);
+      if (current) renderThreadClose(name, current.close);
+      if (restoreFocus && id === currentConversation && id === conversationId() && document.activeElement === document.body) {
+        (current?.close || buttons.get(selected)?.select)?.focus({ preventScroll: true });
+      }
+      requestRefresh();
+    }
+  }
+
   function renderPicker(threads) {
     const names = new Set(threads.map((thread) => thread.name));
-    for (const [name, button] of buttons) {
+    for (const [name, entry] of buttons) {
       if (!names.has(name)) {
-        button.remove();
+        if (deleteConfirmation?.button === entry.close) clearDeleteConfirmation();
+        entry.pill.remove();
         buttons.delete(name);
         views.delete(name);
       }
@@ -1022,45 +1364,58 @@ function startPane() {
     let position = picker.firstElementChild;
     for (const thread of threads) {
       const { name, status, turnCount, outcomeUnknown } = thread;
-      let button = buttons.get(name);
-      if (!button) {
-        button = element("button", "thread");
-        button.type = "button";
+      let entry = buttons.get(name);
+      if (!entry) {
+        const pill = element("div", "thread");
+        pill.dataset.thread = name;
+        const select = element("button", "thread-select");
+        select.type = "button";
+        const close = element("button", "thread-close");
+        close.type = "button";
         const dot = element("span", "dot");
         dot.setAttribute("aria-hidden", "true");
-        button.append(dot, element("span", "thread-name", name), element("span", "thread-count"));
-        button.addEventListener("click", () => {
+        const count = element("span", "thread-count");
+        select.append(dot, element("span", "thread-name", name), count);
+        select.addEventListener("click", () => {
           choose(name);
           requestRefresh();
         });
-        buttons.set(name, button);
+        pill.append(select, close);
+        entry = { pill, select, close, count, thread };
+        close.addEventListener("click", (event) => void closeThread(entry, event));
+        buttons.set(name, entry);
       }
+      entry.thread = thread;
+      const { pill, select, close, count } = entry;
       const countLabel = turnCount + (turnCount === 1 ? " turn" : " turns");
       const description = name + " · " + statusLabel(status) + (outcomeUnknown ? " (outcome unknown)" : "") + " · " + countLabel;
-      if (button.title !== description) {
-        button.dataset.status = status;
-        button.lastElementChild.textContent = turnCount;
-        button.setAttribute("aria-label", description);
-        button.title = description;
+      if (select.title !== description) {
+        pill.dataset.status = status;
+        count.textContent = turnCount;
+        select.setAttribute("aria-label", description);
+        select.title = description;
       }
-      button.setAttribute("aria-pressed", String(name === selected));
-      if (button !== position) picker.insertBefore(button, position);
-      position = button.nextElementSibling;
+      pill.dataset.active = String(name === selected);
+      select.setAttribute("aria-pressed", pill.dataset.active);
+      renderThreadClose(name, close);
+      if (pill !== position) picker.insertBefore(pill, position);
+      position = pill.nextElementSibling;
     }
   }
 
   function choose(name) {
     if (selected === name) return;
     selected = name;
-    for (const [key, button] of buttons) button.setAttribute("aria-pressed", String(key === name));
+    for (const [key, { pill, select }] of buttons) {
+      pill.dataset.active = String(key === name);
+      select.setAttribute("aria-pressed", pill.dataset.active);
+    }
     const view = views.get(name) ?? null;
     if (!name) renderHeaderMeta(null);
     show(view, !view && name ? "Loading " + name + "…" : "");
     setContextOpen(false);
-    modeChosen = false;
-    modelChosen = false;
-    effortChosen = false;
-    composerPrompt.value = drafts.get(name) ?? "";
+    fullAccessAction = null;
+    composerPrompt.value = drafts.get(selectedKey()) ?? "";
     const label = name ? "Message " + name + " directly…" : "";
     composerPrompt.placeholder = label;
     composerPrompt.setAttribute("aria-label", label || "Message Codex");
@@ -1242,6 +1597,13 @@ function startPane() {
         const msg = element("div", "narration");
         msg.innerHTML = renderMarkdown(seg.item.text);
         children.push(msg);
+      } else if (seg.type === "steer") {
+        const bubble = element("div", "steer-bubble");
+        bubble.append(
+          element("div", "prompt-source", "You · Steered"),
+          element("div", "prompt-text", seg.item.text),
+        );
+        children.push(bubble);
       } else {
         const details = element("details", "activity-fold");
         details.dataset.detailsKey = seg.key;
@@ -1449,13 +1811,14 @@ function startPane() {
   async function poll() {
     const id = conversationId();
     if (id !== currentConversation) {
+      clearDeleteConfirmation();
       currentConversation = id;
       choose(null);
       renderPicker([]);
       renderHeaderMeta(null);
       views.clear();
-      drafts.clear();
-      sending.clear();
+      delete notice.dataset.requestError;
+      setNotice("");
     }
     if (!id) {
       show(null, "Open an Antigravity conversation to view its Codex threads.");
@@ -1464,18 +1827,19 @@ function startPane() {
     }
 
     polling = true;
+    const revision = pickerRevision;
     let running = false;
     try {
       const { threads, models } = await postJson("/api/threads", { conversationId: id });
-      if (document.hidden || id !== conversationId()) return;
-      if (Array.isArray(models) && models.length) syncModelOptions(models, views.get(selected)?.thread?.model);
-      running = threads.some((thread) => thread.status === "running");
+      if (document.hidden || id !== conversationId() || revision !== pickerRevision) return;
+      if (Array.isArray(models) && models.length) availableModels = models;
+      running = threads.some(threadBusy);
       if (!threads.some((thread) => thread.name === selected)) choose(threads[0]?.name ?? null);
       renderPicker(threads);
       const name = selected;
       if (name) {
         const { thread } = await postJson("/api/thread", { conversationId: id, thread: name });
-        if (document.hidden || id !== conversationId() || name !== selected) return;
+        if (document.hidden || !isViewing(id, name) || revision !== pickerRevision) return;
         if (thread) {
           running ||= Boolean(thread.busy);
           renderThread(thread);
