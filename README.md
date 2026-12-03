@@ -4,8 +4,9 @@ A lightweight **Google Antigravity** plugin that lets Antigravity run and reuse 
 
 - **Direct `run_command` execution (no bridge LLM)** — Antigravity invokes the bundled `codex-runner.mjs` directly via `run_command` instead of bouncing prompts through an intermediate `flash` subagent: lower latency, zero extra model/token overhead, and zero relay distortion.
 - **Named multi-turn & parallel threads** — each thread (`default`, `architect`, `reviewer`, `impl`, ...) keeps its own `<scratch>/codex/<thread>/state.json`, persists Codex's `session_id`, workspace, and settings on `thread.started`, and seamlessly runs `codex exec resume` on follow-up turns (preserving full context and prompt cache). Multiple independent threads run in parallel as background commands with automatic completion wakeups.
-- **Native Codex side pane (live view + direct follow-up)** — open the conversation pane in Antigravity Desktop to watch interleaved Codex narrations, single-line collapsible command steps, and rendered Markdown + offline KaTeX LaTeX replies in real time; monitor live context window occupancy, workspace/Git branch, and session usage; or message an idle Codex thread directly with selectable model, reasoning effort, and execution mode (sharing the same session lock and journal).
-- **Zero-dependency deterministic runner** — a pure-Node ESM runner (`codex-runner.mjs`) enforces explicit sandbox/approval modes (`read-only` for discussion/review, `auto-review` with Codex Guardian for coding/execution, optional `workspace-write`, and explicit user-requested `danger-full-access`), shell-free `--request-file` + stdin prompt piping, Windows npm shim resolution, exclusive state locking, and truncation-proof file output (`-o`).
+- **Native Codex side pane (live view + mid-turn steer / queue / stop / close)** — open the conversation pane in Antigravity Desktop to watch interleaved Codex narrations, single-line collapsible command steps, and rendered Markdown + offline KaTeX LaTeX replies in real time; monitor live context window occupancy, workspace/Git branch, and session usage; steer a running turn mid-flight (`turn/steer`), gracefully stop/interrupt it (`turn/interrupt`), queue follow-up messages for automatic FIFO next-turn execution, message an idle thread directly with selectable model/effort/mode, or close any idle thread tab (deleting its conversation scratch record after inline confirmation).
+- **Zero-dependency deterministic runner** — a pure-Node ESM runner (`codex-runner.mjs`) uses `codex app-server --stdio` by default (with automatic transparent fallback to `codex exec` for `review` or older CLIs), enforcing explicit sandbox/approval modes (`read-only` for discussion/review, `auto-review` with Codex Guardian for coding/execution, optional `workspace-write`, and explicit user-requested `danger-full-access`), shell-free `--request-file` input, Windows npm shim resolution, exclusive state locking, a private `control/` steer/interrupt inbox, recoverable FIFO `queue/` draining, and truncation-proof file output.
+- **Zero-noise conversation thread roster hook** — a lightweight `PreInvocation` hook (`hooks/roster.mjs`) keeps Antigravity aware of which Codex subagents are currently open, running, idle, or closed in the active conversation (deduplicated by content hash and re-injected after `/compact`), while returning `{}` (zero tokens, zero cache files) in ordinary conversations without Codex threads.
 - **Zero always-on global rules & zero MCP servers** — stays completely silent in ordinary conversations until you explicitly invoke `/codex-subagent` (or ask for Codex).
 - **Lightweight guidance, never ties the model's hands** — explains clearly how to call and resume Codex while keeping collaboration styles (`discuss`, `critic`, `review`, `work`) flexible.
 
@@ -90,7 +91,9 @@ Just ask naturally after `/codex-subagent`:
 
 Click the **Codex** pill in chat to open or toggle the native side pane. Antigravity surfaces the pill once per conversation when it starts or resumes a Codex thread.
 
-The sidecar uses Antigravity's `sidecar_sdk` to read runner artifacts from the owning conversation's `scratch/codex/` directory and live context occupancy from the matching Codex rollout under `~/.codex/sessions/`. It streams interleaved Codex narrations, single-line collapsible commands/edits, and rendered Markdown + offline KaTeX math replies in real time, displays workspace/Git branch and context/quota details, and lets you send direct follow-up messages with selectable model, reasoning effort, and execution mode (guarded by `x-sidecar-token`, the thread's exclusive lock, `expectedLastRunId`, and safe mode defaults that never silently inherit `danger-full-access`). The pane is native to Antigravity and has zero dependencies on CDP or `obsidian-prism`.
+The sidecar uses Antigravity's `sidecar_sdk` to read runner artifacts from the owning conversation's `scratch/codex/` directory and live context occupancy from the matching Codex rollout under `~/.codex/sessions/`. It streams interleaved Codex narrations, single-line collapsible commands/edits, inline `You · Steered` bubbles, and rendered Markdown + offline KaTeX math replies in real time, displays workspace/Git branch and context/quota details, and lets you steer an active turn mid-flight (`Steer`), gracefully interrupt it (`Stop`), queue follow-up messages (`Queue`, automatically dispatched in FIFO order when the active turn completes), close/delete idle thread tabs (removing `<scratch>/codex/<thread>/` with two-step inline confirmation), or send direct messages to an idle thread with selectable model, reasoning effort, and execution mode (all control routes are `POST`-only and guarded by `x-sidecar-token`, the thread's exclusive lock, `expectedRunId`/`expectedLastRunId`, trusted full-access authorization records, and safe mode defaults that never silently inherit `danger-full-access`). The pane is native to Antigravity and has zero dependencies on CDP or `obsidian-prism`.
+
+Meanwhile, `hooks/roster.mjs` keeps Antigravity automatically synced with the conversation's live Codex subagent roster whenever threads start, finish, receive direct side-pane messages, or get closed from the tab bar—without injecting anything in conversations that do not use Codex.
 
 To inspect or continue a thread in your terminal, copy its session ID and run `codex resume <SESSION_ID>`. You can also use `codex resume --include-non-interactive` to find it in the picker because local `codex exec` sessions are stored with `source: "exec"`. External terminal turns bypass the plugin's lock and pane journal.
 
@@ -101,7 +104,7 @@ To inspect or continue a thread in your terminal, copy its session ID and run `c
 Run the zero-dependency unit test suite (requires Node.js `>= 20`):
 
 ```bash
-node --test test/codex-runner.test.mjs test/codex-pane.test.mjs
+node --test test/codex-runner.test.mjs test/codex-pane.test.mjs test/codex-hook.test.mjs
 ```
 
 ---
@@ -111,6 +114,9 @@ node --test test/codex-runner.test.mjs test/codex-pane.test.mjs
 ```text
 agy-codex-as-subagent/
 ├── plugin.json                                     # Plugin manifest
+├── hooks.json                                      # Zero-noise PreInvocation thread-roster hook config
+├── hooks/
+│   └── roster.mjs                                  # Conversation-scoped Codex subagent roster scanner & deduplicated hook
 ├── skills/
 │   └── codex-subagent/
 │       ├── SKILL.md                                # Direct runner runbook & collaboration guide
@@ -119,14 +125,15 @@ agy-codex-as-subagent/
 ├── sidecars/
 │   └── codex_pane/
 │       ├── sidecar.json                            # Native sidecar manifest
-│       ├── main.mjs                                # Conversation-scoped artifacts, rollout telemetry, direct send & asset routes
+│       ├── main.mjs                                # Conversation-scoped artifacts, rollout telemetry, steer/queue/stop/delete & asset routes
 │       ├── index.html                              # Pane markup
 │       ├── styles.css                              # Pane styles
-│       ├── app.js                                  # Live timeline, Markdown/KaTeX renderer, composer & context meter
+│       ├── app.js                                  # Live timeline, Markdown/KaTeX renderer, composer, tab close & context meter
 │       └── vendor/katex/                           # Offline KaTeX 0.19.1 assets (JS, woff2-only CSS & fonts)
 ├── test/
-│   ├── codex-runner.test.mjs                       # Runner unit and concurrency tests
-│   └── codex-pane.test.mjs                         # Pane tests
+│   ├── codex-runner.test.mjs                       # Runner unit, app-server, control/queue & security tests
+│   ├── codex-pane.test.mjs                         # Pane API, control/queue, thread delete & UI tests
+│   └── codex-hook.test.mjs                         # PreInvocation roster hook & CLI tests
 ├── README.md                                       # User docs (not loaded into agent context)
 └── LICENSE                                         # MIT
 ```

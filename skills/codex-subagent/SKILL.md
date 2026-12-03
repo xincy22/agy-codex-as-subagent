@@ -93,6 +93,8 @@ When starting or resuming a Codex thread in Antigravity Desktop, emit this click
 
 [Codex](sidecar://codex-as-subagent/codex_pane/)
 
+The user can also steer an active turn mid-flight (`Steer`), interrupt it (`Stop`), queue follow-up messages (`Queue`), send direct turns to an idle thread, or close/delete idle thread tabs directly from the side pane. A lightweight `PreInvocation` hook (`hooks/roster.mjs`) automatically injects a compact roster summary whenever this conversation's Codex threads change (including after `/compact` or tab deletion); closed threads are removed from `scratch/codex/` and should not be resumed as existing threads.
+
 For terminal handoff, local `codex exec` sessions are stored with `source: "exec"`. The user can inspect or continue a thread in the interactive CLI with `codex resume <SESSION_ID>` or find it in the picker with `codex resume --include-non-interactive`. External terminal turns bypass the plugin's lock and pane journal.
 
 ## Request Fields Reference
@@ -100,6 +102,7 @@ For terminal handoff, local `codex exec` sessions are stored with `source: "exec
 | Field | Values & Notes |
 | :--- | :--- |
 | `action` | `"exec"` (Turn 1 default), `"resume"` (Turn 2+ default), or `"review"` (always `read-only`) |
+| `transport` | `"auto"` (default: `codex app-server --stdio` for live mid-turn `Steer`/`Stop`, with automatic fallback to `codex exec` for `review` or older CLIs), `"app-server"`, or `"exec"` |
 | `mode` | `"read-only"` (default for discussion/critique/inspection), `"auto-review"` (default for coding/execution: `workspace-write` + Codex Guardian auto-review), `"workspace-write"` (strict workspace-only sandbox), or `"danger-full-access"` (**only** when the user explicitly requests full access—never self-escalate; `review` forces `read-only`) |
 | `model` | `"gpt-6.2-sol"` (default), `"gpt-6.1-sol"` (if `6.2-sol` feels overly terse), `"gpt-6.2-astra"` (max reasoning depth, smaller context) |
 | `effort` | `"low"`, `"medium"`, `"high"` (default), `"xhigh"`, `"max"`, `"ultra"` |
