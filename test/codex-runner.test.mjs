@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,11 +8,13 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   acquireStateLock,
+  buildAppServerModeConfig,
   buildCodexArgs,
   createJsonlFramer,
   getTrustedWindowsTaskkillPath,
   isValidUuid,
   mergeRequestOptions,
+  normalizeAppServerNotification,
   parseCliArgs,
   readStateFile,
   resolveCodexCommand,
@@ -26,12 +29,17 @@ const RUNNER_PATH = path.resolve(
 );
 
 function makeTempDir(prefix = "codex-runner-test-") {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  fs.mkdirSync(path.join(directory, ".git"));
+  return directory;
 }
 
-function writeMockCodex(dir, body, name = "mock-codex.mjs") {
+function writeMockCodex(dir, body, name = "mock-codex.mjs", { rejectAppServer = true } = {}) {
   const file = path.join(dir, name);
-  fs.writeFileSync(file, body, "utf8");
+  const guard = rejectAppServer
+    ? 'if (process.argv[2] === "app-server") { process.stderr.write("error: unrecognized subcommand app-server\\n"); process.exit(2); }\n'
+    : "";
+  fs.writeFileSync(file, `${guard}${body}`, "utf8");
   return file;
 }
 
@@ -1167,7 +1175,7 @@ if (resumed) {
     { type: "item", phase: "completed", kind: "agent_message", text: response.slice(0, Math.floor(16384 / 3)) },
     {
       type: "run.finished", status: "completed", exitCode: 0, signal: null, turnCompleted: true,
-      replyReady: true, sessionId, outputFile, durationMs, usage, error: null,
+      replyReady: true, transport: "exec", sessionId, outputFile, durationMs, usage, error: null,
     },
   ]);
 
@@ -1176,11 +1184,12 @@ if (resumed) {
   assert.equal(runningState.status, "running");
   assert.deepEqual(active, {
     runId: result.runId, action: "exec", mode: "read-only", model: "gpt-6.2-sol", effort: "high",
-    startedAt: runningState.turns[0].startedAt, eventsFile, outputFile, requestFile, pid: process.pid,
-    childPid: active.childPid,
+    startedAt: runningState.turns[0].startedAt, eventsFile, outputFile, requestFile,
+    transport: "exec", turnId: null, canSteer: false, canInterrupt: false,
+    pid: process.pid, childPid: active.childPid,
   });
   assert.ok(Number.isInteger(active.childPid) && active.childPid > 0);
-  const { pid, childPid, ...activeDetails } = active;
+  const { pid, childPid, turnId, canSteer, canInterrupt, ...activeDetails } = active;
   assert.deepEqual(runningState.turns, [{
     ...activeDetails, cwd: tmp, status: "running", finishedAt: null, durationMs: null,
     promptPreview: "p".repeat(4096), usage: null, error: null, journalError: null,
@@ -1399,4 +1408,838 @@ console.log(JSON.stringify({ type: "turn.completed" }));
       sessionId: null, exitCode: 0, signal: null, turnCompleted: true, replyReady: true,
     });
   }
+});
+
+test("buildAppServerModeConfig and normalizeAppServerNotification map all modes and item types accurately", () => {
+  assert.deepEqual(buildAppServerModeConfig("read-only"), {
+    sandbox: "read-only",
+    approvalPolicy: "never",
+  });
+  assert.deepEqual(buildAppServerModeConfig("auto-review"), {
+    sandbox: "workspace-write",
+    approvalPolicy: "on-request",
+    approvalsReviewer: "auto_review",
+  });
+  assert.deepEqual(buildAppServerModeConfig("workspace-write"), {
+    sandbox: "workspace-write",
+    approvalPolicy: "never",
+  });
+  assert.deepEqual(buildAppServerModeConfig("danger-full-access"), {
+    sandbox: "danger-full-access",
+    approvalPolicy: "never",
+  });
+
+  // Initial userMessage is ignored; steered userMessage becomes user_steer.
+  assert.equal(normalizeAppServerNotification("item/completed", {
+    item: { type: "userMessage", id: "u1", clientId: null, content: [{ type: "text", text: "init" }] },
+  }, { seenInitialUserMessage: false }), null);
+  assert.deepEqual(normalizeAppServerNotification("item/completed", {
+    item: { type: "userMessage", id: "u2", clientId: "steer:s1", content: [{ type: "text", text: "change plan" }] },
+  }, { seenInitialUserMessage: true }), {
+    type: "item", phase: "completed", itemId: "u2", kind: "user_steer", promptSource: "panel_user", text: "change plan",
+  });
+  assert.deepEqual(normalizeAppServerNotification("item/completed", {
+    item: { type: "fileChange", id: "f1", status: "completed", changes: [{ path: "a.js", kind: { type: "update" } }] },
+  }), {
+    type: "item", phase: "completed", itemId: "f1", kind: "file_change", status: "completed",
+    changes: [{ path: "a.js", kind: "update" }],
+  });
+});
+
+test("runCodex via app-server supports mid-turn turn/steer, approval auto-decline, and resume", async (t) => {
+  const tmp = makeTempDir();
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const sessionId = "01a2318b-4444-5555-6666-000000000001";
+  const recordPath = path.join(tmp, "rpc-log.json");
+  const mockAppServer = writeMockCodex(tmp, `
+import fs from "node:fs";
+import readline from "node:readline";
+const log = [];
+const write = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const rl = readline.createInterface({ input: process.stdin });
+let activeTurn = null;
+let steeredText = null;
+let serverDeclineSeen = false;
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id && !msg.method) {
+    if (msg.result?.decision === "decline") serverDeclineSeen = true;
+    return;
+  }
+  log.push({ method: msg.method, params: msg.params });
+  if (msg.method === "initialize") {
+    write({ jsonrpc: "2.0", id: msg.id, result: { userAgent: "mock-app-server" } });
+  } else if (msg.method === "thread/start") {
+    write({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: ${JSON.stringify(sessionId)} } } });
+  } else if (msg.method === "thread/resume") {
+    write({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: msg.params.threadId } } });
+  } else if (msg.method === "turn/start") {
+    activeTurn = "turn-live-1";
+    write({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: activeTurn, status: "inProgress", items: [] } } });
+    write({ jsonrpc: "2.0", method: "turn/started", params: { threadId: msg.params.threadId, turn: { id: activeTurn, status: "inProgress", items: [] } } });
+    write({ jsonrpc: "2.0", method: "item/completed", params: { item: { type: "userMessage", id: "u0", clientId: null, content: msg.params.input } } });
+    write({ jsonrpc: "2.0", method: "item/started", params: { item: { type: "commandExecution", id: "c1", command: "sleep 1", status: "inProgress" } } });
+    write({ jsonrpc: "2.0", id: 9001, method: "item/commandExecution/requestApproval", params: { itemId: "c1" } });
+    setTimeout(() => {
+      write({ jsonrpc: "2.0", method: "item/completed", params: { item: { type: "commandExecution", id: "c1", command: "sleep 1", status: "completed", exitCode: 0, aggregatedOutput: "ok" } } });
+      const finalText = steeredText ? "FINAL_WITH_STEER:" + steeredText + ":DECLINED=" + serverDeclineSeen : "FINAL_PLAIN";
+      write({ jsonrpc: "2.0", method: "item/completed", params: { item: { type: "agentMessage", id: "m1", phase: "final_answer", text: finalText } } });
+      write({ jsonrpc: "2.0", method: "thread/tokenUsage/updated", params: { tokenUsage: { total: { inputTokens: 120, cachedInputTokens: 80, outputTokens: 25 } } } });
+      fs.writeFileSync(${JSON.stringify(recordPath)}, JSON.stringify(log), "utf8");
+      write({ jsonrpc: "2.0", method: "turn/completed", params: { threadId: msg.params.threadId, turn: { id: activeTurn, status: "completed", items: [] } } });
+    }, 450);
+  } else if (msg.method === "turn/steer") {
+    steeredText = msg.params.input[0].text;
+    write({ jsonrpc: "2.0", id: msg.id, result: { turnId: msg.params.expectedTurnId } });
+    write({ jsonrpc: "2.0", method: "item/completed", params: { item: { type: "userMessage", id: "u-steer", clientId: msg.params.clientUserMessageId, content: msg.params.input } } });
+  }
+});
+`, "mock-app-server.mjs", { rejectAppServer: false });
+
+  const stateFile = path.join(tmp, "state.json");
+  const out1 = path.join(tmp, "turn-1-output.md");
+  const events1 = path.join(tmp, "turn-1-events.jsonl");
+  const controlDir = path.join(tmp, "control");
+  const cwd = path.join(tmp, "workspace");
+  fs.mkdirSync(cwd);
+  fs.mkdirSync(controlDir);
+  const oldAck = path.join(controlDir, "ack-old.json");
+  const hiddenTemp = path.join(controlDir, ".tmp-steer-hidden.json");
+  fs.writeFileSync(oldAck, "{}");
+  fs.utimesSync(oldAck, 1, 1);
+  fs.writeFileSync(hiddenTemp, JSON.stringify({ prompt: "Ignore atomic writer staging files" }));
+  const observedSteerTimeouts = [];
+  const setTimeoutOriginal = globalThis.setTimeout;
+  const timeoutSpy = t.mock.method(globalThis, "setTimeout", (handler, delay, ...args) => {
+    observedSteerTimeouts.push(delay);
+    return setTimeoutOriginal(handler, delay, ...args);
+  });
+  const ackPath = path.join(controlDir, "ack-s1.json");
+  const canonicalAckPath = path.join(fs.realpathSync.native(controlDir), "ack-s1.json");
+  const renameOriginal = fs.renameSync;
+  let ackStagingFile;
+  const renameSpy = t.mock.method(fs, "renameSync", (source, destination) => {
+    if (destination === canonicalAckPath) {
+      ackStagingFile = path.basename(source);
+    }
+    return renameOriginal(source, destination);
+  });
+
+  const runPromise = runCodex({
+    action: "exec",
+    cwd,
+    mode: "auto-review",
+    prompt: "Initial task",
+    outputFile: out1,
+    eventsFile: events1,
+    stateFile,
+    codexBin: mockAppServer,
+  }, { allowTmpControl: true, writeOut: () => {}, writeErr: () => {} });
+
+  // Wait until activeRun binds turnId + canSteer, then send a live steer control file.
+  let activeRun = null;
+  for (let i = 0; i < 40; i++) {
+    await new Promise((r) => setTimeout(r, 25));
+    const st = fs.existsSync(stateFile) ? readStateFile(stateFile) : null;
+    if (st?.activeRun?.canSteer && st.activeRun.turnId) {
+      activeRun = st.activeRun;
+      break;
+    }
+  }
+  assert.ok(activeRun, "activeRun should expose canSteer=true and turnId");
+  assert.equal(activeRun.transport, "app-server");
+  assert.equal(activeRun.turnId, "turn-live-1");
+
+  fs.mkdirSync(controlDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(controlDir, "steer-s1.json"),
+    JSON.stringify({ id: "s1", runId: activeRun.runId, prompt: "Focus on edge cases", promptSource: "panel_user" }),
+    "utf8",
+  );
+
+  const res = await runPromise;
+  timeoutSpy.mock.restore();
+  renameSpy.mock.restore();
+  assert.equal(res.status, "completed");
+  assert.equal(res.transport, "app-server");
+  assert.equal(fs.readFileSync(out1, "utf8"), "FINAL_WITH_STEER:Focus on edge cases:DECLINED=true");
+
+  const ack = JSON.parse(fs.readFileSync(ackPath, "utf8"));
+  assert.equal(ack.ok, true);
+  assert.equal(ack.turnId, "turn-live-1");
+  assert.ok(observedSteerTimeouts.includes(6000));
+  assert.match(ackStagingFile, /^\.tmp-/);
+  assert.equal(fs.existsSync(oldAck), false);
+  assert.equal(fs.existsSync(hiddenTemp), true);
+  assert.deepEqual(fs.readdirSync(controlDir).sort(), [".tmp-steer-hidden.json", "ack-s1.json"]);
+  const startRpcLog = JSON.parse(fs.readFileSync(recordPath, "utf8"));
+  assert.equal(startRpcLog.find((call) => call.method === "thread/start").params.sandbox, "workspace-write");
+  assert.equal(Object.hasOwn(startRpcLog.find((call) => call.method === "turn/start").params, "sandboxPolicy"), false);
+
+  const journal = readJournal(events1);
+  assert.ok(journal.some((ev) => ev.type === "item" && ev.kind === "user_steer" && ev.text === "Focus on edge cases"));
+
+  // Resume verifies excludeTurns: true and auto_review forwarding.
+  const out2 = path.join(tmp, "turn-2-output.md");
+  const res2 = await runCodex({
+    action: "resume",
+    prompt: "Second turn",
+    outputFile: out2,
+    stateFile,
+    codexBin: mockAppServer,
+  }, { allowTmpControl: true, writeOut: () => {}, writeErr: () => {} });
+  assert.equal(res2.status, "completed");
+  const rpcLog = JSON.parse(fs.readFileSync(recordPath, "utf8"));
+  const resumeCall = rpcLog.find((c) => c.method === "thread/resume");
+  assert.equal(resumeCall.params.threadId, sessionId);
+  assert.equal(resumeCall.params.excludeTurns, true);
+  assert.equal(resumeCall.params.approvalsReviewer, "auto_review");
+  assert.equal(resumeCall.params.sandbox, "workspace-write");
+  assert.equal(Object.hasOwn(rpcLog.find((call) => call.method === "turn/start").params, "sandboxPolicy"), false);
+});
+
+test("runCodex handles graceful turn/interrupt via control inbox without draining queue", async (t) => {
+  const tmp = makeTempDir();
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const sessionId = "01a2318b-4444-5555-6666-000000000002";
+  const mockAppServer = writeMockCodex(tmp, `
+import readline from "node:readline";
+const write = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const rl = readline.createInterface({ input: process.stdin });
+let tid = ${JSON.stringify(sessionId)};
+let activeTurn = "turn-int-1";
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    write({ jsonrpc: "2.0", id: msg.id, result: { userAgent: "mock" } });
+  } else if (msg.method === "thread/start") {
+    write({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: tid } } });
+  } else if (msg.method === "turn/start") {
+    write({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: activeTurn, status: "inProgress", items: [] } } });
+    write({ jsonrpc: "2.0", method: "turn/started", params: { threadId: tid, turn: { id: activeTurn, status: "inProgress", items: [] } } });
+  } else if (msg.method === "turn/interrupt") {
+    write({ jsonrpc: "2.0", id: msg.id, result: {} });
+    write({ jsonrpc: "2.0", method: "turn/completed", params: { threadId: tid, turn: { id: activeTurn, status: "interrupted", items: [] } } });
+  }
+});
+`, "mock-interrupt.mjs", { rejectAppServer: false });
+
+  const stateFile = path.join(tmp, "state.json");
+  const controlDir = path.join(tmp, "control");
+  const queueDir = path.join(tmp, "queue");
+  const cwd = path.join(tmp, "workspace");
+  fs.mkdirSync(cwd);
+  fs.mkdirSync(queueDir, { recursive: true });
+  const queuedFile = path.join(queueDir, "q-1700000000000-aabbccdd.json");
+  fs.writeFileSync(queuedFile, JSON.stringify({ id: "q-1700000000000-aabbccdd", prompt: "Should wait", mode: "read-only" }), "utf8");
+
+  const runPromise = runCodex({
+    action: "exec",
+    cwd,
+    mode: "read-only",
+    prompt: "Long task",
+    outputFile: path.join(tmp, "turn-1-output.md"),
+    stateFile,
+    codexBin: mockAppServer,
+  }, { allowTmpControl: true, writeOut: () => {}, writeErr: () => {} });
+
+  let runId = null;
+  for (let i = 0; i < 40; i++) {
+    await new Promise((r) => setTimeout(r, 25));
+    const st = fs.existsSync(stateFile) ? readStateFile(stateFile) : null;
+    if (st?.activeRun?.turnId) {
+      runId = st.activeRun.runId;
+      break;
+    }
+  }
+  assert.ok(runId);
+  fs.mkdirSync(controlDir, { recursive: true });
+  fs.writeFileSync(path.join(controlDir, "interrupt-i1.json"), JSON.stringify({ id: "i1", runId }), "utf8");
+
+  const res = await runPromise;
+  assert.equal(res.status, "interrupted");
+  const ack = JSON.parse(fs.readFileSync(path.join(controlDir, "ack-i1.json"), "utf8"));
+  assert.equal(ack.ok, true);
+  // Queue item must remain untouched after an interrupt!
+  assert.equal(fs.existsSync(queuedFile), true);
+});
+
+test("runCodex automatically dispatches the next queued turn after normal completion", async (t) => {
+  const tmp = makeTempDir();
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const sessionId = "01a2318b-4444-5555-6666-000000000003";
+  const mock = writeMockCodex(tmp, `
+import fs from "node:fs";
+const args = process.argv.slice(2);
+const out = args[args.indexOf("-o") + 1];
+let prompt = "";
+for await (const c of process.stdin) prompt += c.toString("utf8");
+process.stdout.write(JSON.stringify({ type: "thread.started", thread_id: ${JSON.stringify(sessionId)} }) + "\\n");
+process.stdout.write(JSON.stringify({ type: "turn.started" }) + "\\n");
+const reply = "ECHO:" + prompt.trim();
+fs.writeFileSync(out, reply, "utf8");
+process.stdout.write(JSON.stringify({ type: "item.completed", item: { id: "m", type: "agent_message", text: reply } }) + "\\n");
+process.stdout.write(JSON.stringify({ type: "turn.completed" }) + "\\n");
+`);
+
+  const stateFile = path.join(tmp, "state.json");
+  const queueDir = path.join(tmp, "queue");
+  const cwd = path.join(tmp, "workspace");
+  fs.mkdirSync(cwd);
+  fs.mkdirSync(queueDir, { recursive: true });
+  const queuedFile = path.join(queueDir, "q-1700000000001-11223344.json");
+  fs.writeFileSync(queuedFile, JSON.stringify({
+    id: "q-1700000000001-11223344",
+    prompt: "Auto queued follow-up",
+    mode: "read-only",
+    promptSource: "panel_user",
+  }), "utf8");
+
+  const res1 = await runCodex({
+    action: "exec",
+    cwd,
+    mode: "read-only",
+    prompt: "First turn",
+    outputFile: path.join(tmp, "turn-1-output.md"),
+    stateFile,
+    codexBin: mock,
+  }, { allowTmpControl: true, writeOut: () => {}, writeErr: () => {} });
+  assert.equal(res1.status, "completed");
+
+  // Wait for detached Turn 2 to finish draining the queue.
+  let finalState = null;
+  for (let i = 0; i < 60; i++) {
+    await new Promise((r) => setTimeout(r, 50));
+    const st = readStateFile(stateFile);
+    if (st?.turns?.length === 2 && st.status === "completed" && !st.activeRun) {
+      finalState = st;
+      break;
+    }
+  }
+  assert.ok(finalState, "queued second turn should complete automatically");
+  assert.equal(fs.existsSync(queuedFile), false);
+  assert.equal(fs.existsSync(path.join(queueDir, `claiming-${path.basename(queuedFile)}`)), false);
+  assert.equal(finalState.turns[1].promptSource, "panel_user");
+  assert.equal(fs.readFileSync(finalState.turns[1].outputFile, "utf8"), "ECHO:Auto queued follow-up");
+});
+
+
+const APP_SESSION_ID = "01a2318b-4444-5555-6666-000000000009";
+
+function writeAppServerMock(dir, { onStart, onInterrupt = "", setup = "" }) {
+  return writeMockCodex(dir, `
+import fs from "node:fs";
+import readline from "node:readline";
+${setup}
+const write = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const reply = (id, result) => write({ jsonrpc: "2.0", id, result });
+const notify = (method, params) => write({ jsonrpc: "2.0", method, params });
+const sessionId = ${JSON.stringify(APP_SESSION_ID)};
+const turnId = "audit-turn";
+const finish = (status = "completed") => {
+  notify("item/completed", { item: { type: "agentMessage", id: "m", phase: "final_answer", text: "APP REPLY" } });
+  notify("turn/completed", { turn: { id: turnId, status } });
+};
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") reply(msg.id, {});
+  if (msg.method === "thread/start" || msg.method === "thread/resume") reply(msg.id, { thread: { id: sessionId } });
+  if (msg.method === "turn/start") {
+    reply(msg.id, { turn: { id: turnId } });
+    notify("turn/started", { turn: { id: turnId } });
+    ${onStart}
+  }
+  if (msg.method === "turn/interrupt") {
+    ${onInterrupt}
+  }
+});
+`, "mock-audit-app-server.mjs", { rejectAppServer: false });
+}
+
+function makeAuditFixture(t, { useGit = true, threadInsideCwd = false } = {}) {
+  const tmp = fs.realpathSync.native(makeTempDir());
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  if (!useGit) fs.rmdirSync(path.join(tmp, ".git"));
+  const cwd = path.join(tmp, "workspace");
+  const threadDir = path.join(threadInsideCwd ? cwd : tmp, "thread");
+  const queueDir = path.join(threadDir, "queue");
+  const controlDir = path.join(threadDir, "control");
+  fs.mkdirSync(cwd);
+  fs.mkdirSync(queueDir, { recursive: true });
+  fs.mkdirSync(controlDir);
+  const stateFile = path.join(threadDir, "state.json");
+  const outputFile = path.join(threadDir, "turn-output.md");
+  const request = { action: "exec", cwd, stateFile, outputFile, prompt: "Audit initial turn", transport: "app-server" };
+  return { tmp, cwd, threadDir, queueDir, controlDir, stateFile, outputFile, request };
+}
+
+function enqueueAuditTurn(queueDir, index, mode = "read-only") {
+  const id = `q-1700000000000-${index.toString(16).padStart(8, "0")}`;
+  const item = { id, mode, prompt: `Queued item ${index}`, createdAt: new Date().toISOString() };
+  const file = path.join(queueDir, `${id}.json`);
+  const claim = path.join(queueDir, `claiming-${id}.json`);
+  fs.writeFileSync(file, JSON.stringify(item));
+  return { file, claim, item };
+}
+
+async function waitForAuditCondition(read, timeout = 4000) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    const value = read();
+    if (value) return value;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.fail("Timed out waiting for runner condition");
+}
+
+const quietAuditIo = { writeOut: () => {}, writeErr: () => {} };
+
+for (const { name, threadInsideCwd, envOptIn } of [
+  { name: "inside cwd", threadInsideCwd: true, envOptIn: false },
+  { name: "inside cwd with the temp override", threadInsideCwd: true, envOptIn: true },
+  { name: "inside os.tmpdir outside cwd", threadInsideCwd: false, envOptIn: false },
+]) {
+  test(`runCodex disallows control and queue dispatch for thread directories ${name}`, async (t) => {
+    const oldOptIn = process.env.CODEX_RUNNER_ALLOW_TMP_CONTROL;
+    t.after(() => {
+      if (oldOptIn === undefined) delete process.env.CODEX_RUNNER_ALLOW_TMP_CONTROL;
+      else process.env.CODEX_RUNNER_ALLOW_TMP_CONTROL = oldOptIn;
+    });
+    if (envOptIn) process.env.CODEX_RUNNER_ALLOW_TMP_CONTROL = "1";
+    else delete process.env.CODEX_RUNNER_ALLOW_TMP_CONTROL;
+
+    const { tmp, request, stateFile, controlDir, queueDir } = makeAuditFixture(t, { threadInsideCwd });
+    const pending = enqueueAuditTurn(queueDir, 1);
+    const steerFile = path.join(controlDir, "steer-refused.json");
+    const interruptFile = path.join(controlDir, "interrupt-refused.json");
+    fs.writeFileSync(steerFile, JSON.stringify({ prompt: "Should not steer" }));
+    fs.writeFileSync(interruptFile, "{}");
+    const codexBin = writeAppServerMock(tmp, {
+      onStart: "setTimeout(finish, 250);",
+      onInterrupt: 'reply(msg.id, {}); finish("interrupted");',
+    });
+    let activeRun;
+    const result = await runCodex({ ...request, codexBin }, {
+      ...quietAuditIo,
+      writeOut(line) {
+        if (line === "[codex] turn started") activeRun = readStateFile(stateFile).activeRun;
+      },
+    });
+    assert.equal(result.status, "completed");
+    assert.equal(activeRun.canSteer, false);
+    assert.equal(activeRun.canInterrupt, false);
+    assert.equal(fs.existsSync(steerFile), true);
+    assert.equal(fs.existsSync(interruptFile), true);
+    assert.deepEqual(fs.readdirSync(queueDir), [path.basename(pending.file)]);
+    assert.equal(readStateFile(stateFile).turns.length, 1);
+  });
+}
+
+test("runCodex refuses control and queue subdirectories replaced with symlinks", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  const { tmp, request, controlDir, queueDir } = makeAuditFixture(t);
+  const externalControl = path.join(tmp, "elsewhere-control");
+  const externalQueue = path.join(tmp, "elsewhere-queue");
+  fs.mkdirSync(externalControl);
+  fs.mkdirSync(externalQueue);
+  const externalInterrupt = path.join(externalControl, "interrupt-external.json");
+  fs.writeFileSync(externalInterrupt, "{}");
+  const queued = enqueueAuditTurn(externalQueue, 1);
+  const codexBin = writeAppServerMock(tmp, {
+    onStart: "setTimeout(finish, 250);",
+    onInterrupt: 'reply(msg.id, {}); finish("interrupted");',
+  });
+  const result = await runCodex({ ...request, codexBin }, {
+    ...quietAuditIo,
+    allowTmpControl: true,
+    writeOut(line) {
+      if (line !== "[codex] turn started") return;
+      fs.renameSync(controlDir, controlDir + "-original");
+      fs.renameSync(queueDir, queueDir + "-original");
+      fs.symlinkSync(externalControl, controlDir, "dir");
+      fs.symlinkSync(externalQueue, queueDir, "dir");
+    },
+  });
+  assert.equal(result.status, "completed");
+  assert.equal(fs.existsSync(externalInterrupt), true);
+  assert.deepEqual(fs.readdirSync(externalControl), [path.basename(externalInterrupt)]);
+  assert.deepEqual(fs.readdirSync(externalQueue), [path.basename(queued.file)]);
+});
+
+test("runCodex drops unauthorized full-access queue items and consumes valid authorization at handoff", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  const { tmp, request, queueDir, threadDir, stateFile } = makeAuditFixture(t);
+  const trustedAuthDir = path.join(tmp, "auth");
+  fs.mkdirSync(trustedAuthDir);
+  const hash = (text) => createHash("sha256").update(text).digest("hex");
+  const variants = [
+    "missing", "expired", "wrong-prompt", "wrong-id", "wrong-thread", "wrong-mode", "wrong-created",
+    "symlink", "hardlink", "valid",
+  ];
+  const items = variants.map((variant, index) => {
+    const entry = enqueueAuditTurn(queueDir, index + 1, "danger-full-access");
+    const { item } = entry;
+    const authFile = path.join(trustedAuthDir, `${hash(`${threadDir}:${item.id}`)}.json`);
+    const record = {
+      id: variant === "wrong-id" ? "not-the-item" : item.id,
+      threadDir: variant === "wrong-thread" ? tmp : threadDir,
+      mode: variant === "wrong-mode" ? "read-only" : item.mode,
+      promptSha256: hash(variant === "wrong-prompt" ? "wrong" : item.prompt),
+      createdAt: variant === "wrong-created" ? new Date(0).toISOString() : item.createdAt,
+      expiresAt: new Date(Date.now() + (variant === "expired" ? -60_000 : 60_000)).toISOString(),
+    };
+    if (variant === "symlink" || variant === "hardlink") {
+      const other = path.join(tmp, `${variant}.json`);
+      fs.writeFileSync(other, JSON.stringify(record));
+      if (variant === "symlink") fs.symlinkSync(other, authFile);
+      else fs.linkSync(other, authFile);
+    } else if (variant !== "missing") {
+      fs.writeFileSync(authFile, JSON.stringify(record));
+    }
+    return { ...entry, authFile };
+  });
+  const authorized = items.at(-1);
+  const codexBin = writeAppServerMock(tmp, {
+    onStart: `
+if (msg.params.input[0].text === ${JSON.stringify(authorized.item.prompt)}) {
+  if (!fs.existsSync(${JSON.stringify(stateFile + ".lock")}) ||
+      fs.existsSync(${JSON.stringify(authorized.claim)}) ||
+      fs.existsSync(${JSON.stringify(authorized.authFile)})) process.exit(9);
+}
+finish();
+`,
+  });
+  const errors = [];
+  let handoff;
+  const result = await runCodex({ ...request, codexBin }, {
+    ...quietAuditIo,
+    allowTmpControl: true,
+    trustedAuthDir,
+    writeErr: (line) => errors.push(line),
+    spawnQueueRunner(command, args, options) {
+      handoff = JSON.parse(fs.readFileSync(args.at(-1), "utf8"));
+      assert.equal(fs.existsSync(authorized.claim), true);
+      assert.equal(fs.existsSync(authorized.authFile), true);
+      assert.equal(fs.existsSync(`${stateFile}.lock`), false);
+      return spawn(command, args, options);
+    },
+  });
+  assert.equal(result.status, "completed");
+  assert.equal(handoff.queueClaimFile, authorized.claim);
+  assert.equal(handoff.queueAuthFile, authorized.authFile);
+  for (const { item } of items.slice(0, -1)) {
+    assert.ok(errors.some((line) => line.includes(item.id) && line.includes("invalid trusted authorization")));
+  }
+  const final = await waitForAuditCondition(() => {
+    const state = readStateFile(stateFile);
+    return state.turns.length === 2 && !state.activeRun && !fs.existsSync(`${stateFile}.lock`) && state;
+  });
+  assert.deepEqual(fs.readdirSync(queueDir), []);
+  assert.equal(fs.existsSync(authorized.authFile), false);
+  assert.equal(final.status, "completed");
+  assert.equal(final.turns[1].mode, "danger-full-access");
+  assert.equal(final.turns[1].promptPreview, authorized.item.prompt);
+});
+
+test("runCodex refuses an authorization directory under cwd even with temp control enabled", async (t) => {
+  const { tmp, cwd, request, queueDir, threadDir } = makeAuditFixture(t);
+  const item = enqueueAuditTurn(queueDir, 1, "danger-full-access");
+  const trustedAuthDir = path.join(cwd, "untrusted-auth");
+  fs.mkdirSync(trustedAuthDir);
+  const hash = (text) => createHash("sha256").update(text).digest("hex");
+  fs.writeFileSync(path.join(trustedAuthDir, `${hash(`${threadDir}:${item.item.id}`)}.json`), JSON.stringify({
+    id: item.item.id,
+    threadDir,
+    mode: item.item.mode,
+    promptSha256: hash(item.item.prompt),
+    createdAt: item.item.createdAt,
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+  }));
+  const errors = [];
+  const codexBin = writeAppServerMock(tmp, { onStart: "finish();" });
+  const result = await runCodex({ ...request, codexBin }, {
+    ...quietAuditIo,
+    allowTmpControl: true,
+    trustedAuthDir,
+    writeErr: (line) => errors.push(line),
+  });
+  assert.equal(result.status, "completed");
+  assert.deepEqual(fs.readdirSync(queueDir), []);
+  assert.match(errors.join("\n"), /invalid trusted authorization/);
+});
+
+test("runCodex restores a claim after a busy thread or stale last-run check", async (t) => {
+  const { request, stateFile, queueDir } = makeAuditFixture(t);
+  const queued = enqueueAuditTurn(queueDir, 1);
+  const resume = {
+    ...request,
+    action: "resume",
+    mode: queued.item.mode,
+    prompt: queued.item.prompt,
+    expectedLastRunId: "old-run",
+    queueClaimFile: queued.claim,
+  };
+  writeStateFileAtomic(stateFile, {
+    cwd: request.cwd,
+    sessionId: APP_SESSION_ID,
+    turns: [{ runId: "winning-run" }],
+  });
+  const runnerIo = { ...quietAuditIo, allowTmpControl: true };
+  fs.renameSync(queued.file, queued.claim);
+  const winner = acquireStateLock(stateFile);
+  try {
+    await assert.rejects(runCodex(resume, runnerIo), /Another Codex turn is already active/);
+    assert.equal(fs.existsSync(winner.lockPath), true);
+    assert.deepEqual(fs.readdirSync(queueDir), [path.basename(queued.file)]);
+  } finally {
+    winner.release();
+  }
+  fs.renameSync(queued.file, queued.claim);
+  await assert.rejects(runCodex(resume, runnerIo), { code: "STALE_THREAD_STATE" });
+  assert.deepEqual(fs.readdirSync(queueDir), [path.basename(queued.file)]);
+  assert.equal(fs.existsSync(`${stateFile}.lock`), false);
+  assert.equal(fs.existsSync(request.outputFile), false);
+});
+
+test("runCodex recovers a stale claim and restores it when replacement spawn emits ENOENT", async (t) => {
+  const { tmp, request, queueDir, threadDir, stateFile } = makeAuditFixture(t);
+  const queued = enqueueAuditTurn(queueDir, 1);
+  fs.renameSync(queued.file, queued.claim);
+  const staleTime = new Date(Date.now() - 20_000);
+  fs.utimesSync(queued.claim, staleTime, staleTime);
+  const errors = [];
+  let generatedRequest;
+  const codexBin = writeAppServerMock(tmp, { onStart: "finish();" });
+  const result = await runCodex({ ...request, codexBin }, {
+    ...quietAuditIo,
+    allowTmpControl: true,
+    writeErr: (line) => errors.push(line),
+    spawnQueueRunner(_command, args, options) {
+      generatedRequest = args.at(-1);
+      assert.equal(fs.existsSync(queued.claim), true);
+      assert.equal(fs.existsSync(queued.file), false);
+      assert.equal(JSON.parse(fs.readFileSync(generatedRequest, "utf8")).queueClaimFile, queued.claim);
+      return spawn(path.join(threadDir, "missing-runner-binary"), [], options);
+    },
+  });
+  assert.equal(result.status, "completed");
+  assert.ok(generatedRequest);
+  assert.equal(fs.existsSync(generatedRequest), false);
+  assert.equal(fs.existsSync(`${stateFile}.lock`), false);
+  assert.deepEqual(fs.readdirSync(queueDir), [path.basename(queued.file)]);
+  assert.match(errors.join("\n"), /queue dispatch spawn failed:.*ENOENT/);
+});
+
+for (const duringFallback of [false, true]) {
+  test(`runCodex does not launch exec on SIGTERM ${duringFallback ? "while awaiting fallback shutdown" : "during app-server initialization"}`, {
+    timeout: 7000,
+    skip: process.platform === "win32",
+  }, async (t) => {
+    const { tmp, request, stateFile } = makeAuditFixture(t);
+    const initMarker = path.join(tmp, "initializing");
+    const shutdownMarker = path.join(tmp, "shutting-down");
+    const execMarker = path.join(tmp, "exec-started");
+    const codexBin = writeMockCodex(tmp, `
+import fs from "node:fs";
+if (process.argv[2] !== "app-server") {
+  fs.writeFileSync(${JSON.stringify(execMarker)}, "");
+  process.exit(0);
+}
+${duringFallback ? `process.once("SIGTERM", () => {
+  fs.writeFileSync(${JSON.stringify(shutdownMarker)}, "");
+  setTimeout(() => process.exit(0), 400);
+});` : ""}
+process.stdin.once("data", () => {
+  fs.writeFileSync(${JSON.stringify(initMarker)}, "");
+  ${duringFallback ? 'console.log("legacy CLI");' : ""}
+});
+process.stdin.resume();
+`, "mock-init.mjs", { rejectAppServer: false });
+    const requestFile = path.join(tmp, "request.json");
+    fs.writeFileSync(requestFile, JSON.stringify({ ...request, transport: "auto", codexBin }));
+    const runner = spawn(process.execPath, [RUNNER_PATH, "--request-file", requestFile], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    t.after(() => runner.kill("SIGKILL"));
+    const stdout = [];
+    runner.stdout.on("data", (chunk) => stdout.push(chunk));
+    const closed = new Promise((resolve, reject) => {
+      runner.once("error", reject);
+      runner.once("close", resolve);
+    });
+    await waitForAuditCondition(() => fs.existsSync(duringFallback ? shutdownMarker : initMarker));
+    runner.kill("SIGTERM");
+    assert.equal(await closed, 1);
+    assert.match(Buffer.concat(stdout).toString("utf8"), /^STATUS=interrupted$/m);
+    assert.equal(fs.existsSync(execMarker), false);
+    assert.equal(fs.existsSync(`${stateFile}.lock`), false);
+    assert.equal(readStateFile(stateFile).status, "interrupted");
+  });
+}
+
+test("runCodex only accepts app-server replies written to its original exclusive output file", async (t) => {
+  const { tmp, request, stateFile, outputFile } = makeAuditFixture(t);
+  const movedOutput = outputFile + ".original";
+  const codexBin = writeAppServerMock(tmp, { onStart: "setTimeout(finish, 150);" });
+  const errors = [];
+  const stdout = [];
+  const result = await runCodex({ ...request, codexBin }, {
+    ...quietAuditIo,
+    writeErr: (line) => errors.push(line),
+    writeOut(line) {
+      stdout.push(line);
+      if (line !== "[codex] turn started") return;
+      fs.renameSync(outputFile, movedOutput);
+      fs.writeFileSync(outputFile, "Unrelated text");
+    },
+  });
+  assert.equal(result.status, "completed");
+  assert.equal(result.replyReady, false);
+  assert.ok(stdout.includes("REPLY_READY=false"));
+  assert.equal(readStateFile(stateFile).replyReady, false);
+  assert.equal(fs.readFileSync(outputFile, "utf8"), "Unrelated text");
+  assert.equal(fs.readFileSync(movedOutput, "utf8"), "APP REPLY");
+  assert.match(errors.join("\n"), /output file changed during the turn/);
+});
+
+test("runCodex rejects a preexisting FIFO during queued app-server preflight and restores the claim", {
+  skip: process.platform === "win32",
+}, (t) => {
+  const { tmp, request, stateFile, queueDir, outputFile } = makeAuditFixture(t);
+  const queued = enqueueAuditTurn(queueDir, 1);
+  fs.renameSync(queued.file, queued.claim);
+  writeStateFileAtomic(stateFile, {
+    cwd: request.cwd,
+    sessionId: APP_SESSION_ID,
+    turns: [{ runId: "previous-run" }],
+  });
+  const fifo = spawnSync("mkfifo", [outputFile], { encoding: "utf8", timeout: 2000 });
+  assert.ifError(fifo.error);
+  assert.equal(fifo.status, 0, fifo.stderr);
+  const codexBin = writeAppServerMock(tmp, { onStart: "finish();" });
+  const requestFile = path.join(tmp, "queued-request.json");
+  fs.writeFileSync(requestFile, JSON.stringify({
+    ...request,
+    action: "resume",
+    mode: queued.item.mode,
+    prompt: queued.item.prompt,
+    queueClaimFile: queued.claim,
+    expectedLastRunId: "previous-run",
+    codexBin,
+  }));
+  const runner = spawnSync(process.execPath, [RUNNER_PATH, "--request-file", requestFile], {
+    encoding: "utf8",
+    timeout: 3000,
+    killSignal: "SIGKILL",
+    env: { ...process.env, CODEX_RUNNER_ALLOW_TMP_CONTROL: "1" },
+  });
+  assert.ifError(runner.error);
+  assert.equal(runner.status, 2);
+  assert.match(runner.stderr, /--output-file must be a regular file/);
+  assert.equal(fs.lstatSync(outputFile).isFIFO(), true);
+  assert.deepEqual(fs.readdirSync(queueDir), [path.basename(queued.file)]);
+  assert.equal(fs.existsSync(`${stateFile}.lock`), false);
+});
+
+for (const status of ["completed", "failed"]) {
+  test(`runCodex honors app-server terminal status ${status} when Stop races completion`, async (t) => {
+    const { tmp, request, stateFile, controlDir, queueDir } = makeAuditFixture(t, { useGit: false });
+    const queued = enqueueAuditTurn(queueDir, 1);
+    const codexBin = writeAppServerMock(tmp, {
+      onStart: `if (msg.params.input[0].text === ${JSON.stringify(queued.item.prompt)}) finish();`,
+      onInterrupt: `finish(${JSON.stringify(status)}); reply(msg.id, {});`,
+    });
+    const timeouts = [];
+    const realSetTimeout = globalThis.setTimeout;
+    const timeoutSpy = t.mock.method(globalThis, "setTimeout", (handler, delay, ...args) => {
+      timeouts.push(delay);
+      return realSetTimeout(handler, delay, ...args);
+    });
+    const result = await runCodex({ ...request, codexBin, skipGitRepoCheck: true }, {
+      ...quietAuditIo,
+      allowTmpControl: true,
+      appServerInitTimeoutMs: 1000,
+      writeOut(line) {
+        if (line === "[codex] turn started") {
+          const { runId } = readStateFile(stateFile).activeRun;
+          fs.writeFileSync(path.join(controlDir, "interrupt-late.json"), JSON.stringify({ runId }));
+        }
+      },
+    });
+    timeoutSpy.mock.restore();
+    assert.ok(timeouts.includes(4000));
+    assert.equal(result.status, status);
+    assert.equal(result.replyReady, status === "completed");
+    const ack = JSON.parse(fs.readFileSync(path.join(controlDir, "ack-late.json"), "utf8"));
+    assert.equal(ack.ok, true);
+    if (status === "completed") {
+      const final = await waitForAuditCondition(() => {
+        const state = readStateFile(stateFile);
+        return state.turns.length === 2 && !state.activeRun && !fs.existsSync(`${stateFile}.lock`) && state;
+      });
+      assert.equal(final.status, "completed");
+      assert.equal(final.skipGitRepoCheck, true);
+      assert.equal(fs.existsSync(queued.claim), false);
+      assert.equal(fs.existsSync(queued.file), false);
+    } else {
+      assert.equal(fs.existsSync(queued.file), true);
+      assert.equal(readStateFile(stateFile).turns.length, 1);
+    }
+  });
+}
+
+test("runCodex fails promptly and releases the lock on an oversized app-server frame without a newline", {
+  timeout: 3500,
+}, async (t) => {
+  const { tmp, request, stateFile } = makeAuditFixture(t);
+  const codexBin = writeAppServerMock(tmp, {
+    onStart: `
+const oversized = JSON.stringify({ method: "turn/completed", params: {
+  turn: { status: "completed", items: ["x".repeat(2048)] },
+} });
+process.stdout.write(oversized.slice(0, 512));
+setTimeout(() => process.stdout.write(oversized.slice(512)), 20);
+`,
+  });
+  const errors = [];
+  const result = await runCodex({ ...request, codexBin, transport: "auto" }, {
+    ...quietAuditIo,
+    maxFrameBytes: 512,
+    writeErr: (line) => errors.push(line),
+  });
+  assert.equal(result.status, "failed");
+  assert.equal(result.transport, "app-server");
+  assert.equal(result.replyReady, false);
+  assert.equal(fs.existsSync(`${stateFile}.lock`), false);
+  assert.match(errors.join("\n"), /Codex app-server frame exceeded maximum size limit/);
+  assert.equal(readStateFile(stateFile).turns[0].error, "Codex app-server frame exceeded maximum size limit");
+});
+
+test("runCodex enforces app-server Git preflight and persists an explicit skip across resume", async (t) => {
+  const { tmp, cwd, request, stateFile, outputFile } = makeAuditFixture(t, { useGit: false });
+  const launchMarker = path.join(tmp, "app-started");
+  const codexBin = writeAppServerMock(tmp, {
+    setup: `fs.writeFileSync(${JSON.stringify(launchMarker)}, "started");`,
+    onStart: "finish();",
+  });
+  const options = { ...request, codexBin };
+  await assert.rejects(runCodex(options, quietAuditIo), /Not inside a trusted Git repository; pass --skip-git-repo-check to run here\./);
+  assert.equal(fs.existsSync(launchMarker), false);
+  assert.equal(fs.existsSync(`${stateFile}.lock`), false);
+  assert.equal(fs.existsSync(outputFile), false);
+
+  assert.equal((await runCodex({ ...options, skipGitRepoCheck: true }, quietAuditIo)).status, "completed");
+  assert.equal(readStateFile(stateFile).skipGitRepoCheck, true);
+  assert.equal((await runCodex({ ...options, action: "resume" }, quietAuditIo)).status, "completed");
+  assert.equal(readStateFile(stateFile).skipGitRepoCheck, true);
+
+  fs.writeFileSync(path.join(cwd, ".git"), "gitdir: worktrees/example\n");
+  const nested = path.join(cwd, "nested");
+  fs.mkdirSync(nested);
+  assert.equal((await runCodex({ ...options, cwd: nested }, quietAuditIo)).status, "completed");
+  assert.equal(readStateFile(stateFile).skipGitRepoCheck, undefined);
 });

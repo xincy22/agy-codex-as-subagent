@@ -5,17 +5,28 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const SELF_SCRIPT_PATH = fileURLToPath(import.meta.url);
 
 export const DEFAULT_MODEL = "gpt-6.2-sol";
 export const DEFAULT_EFFORT = "high";
-export const DEFAULT_MAX_LINE_BYTES = 2 * 1024 * 1024; // 2 MiB per JSONL record
+export const DEFAULT_MAX_LINE_BYTES = 16 * 1024 * 1024;
 
 const VALID_ACTIONS = new Set(["exec", "resume", "review"]);
 const VALID_PROMPT_SOURCES = new Set(["parent", "panel_user"]);
 const VALID_MODES = new Set(["read-only", "auto-review", "workspace-write", "danger-full-access"]);
 const VALID_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max", "ultra"]);
+const VALID_TRANSPORTS = new Set(["auto", "app-server", "exec"]);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const QUEUE_FILE_RE = /^q-\d{13,}-[0-9a-f]{8}\.json$/;
+const QUEUE_CLAIM_PREFIX = "claiming-";
+const QUEUE_CLAIM_TIMEOUT_MS = 15_000;
+const CONTROL_STEER_RE = /^steer-([a-zA-Z0-9_-]{1,64})\.json$/;
+const CONTROL_INTERRUPT_RE = /^interrupt-([a-zA-Z0-9_-]{1,64})\.json$/;
+const APP_SERVER_INIT_TIMEOUT_MS = 4000;
+const CONTROL_POLL_INTERVAL_MS = 150;
+const CONTROL_ACK_TIMEOUT_MS = 60_000;
 const MAX_STDERR_BYTES = 32 * 1024;
 const MAX_PROMPT_BYTES = 256 * 1024;
 const MAX_TURNS = 200;
@@ -119,6 +130,7 @@ export function parseCliArgs(argv) {
     reviewTarget: undefined,
     skipGitRepoCheck: false,
     codexBin: undefined,
+    transport: undefined,
   };
 
   const valueFlags = new Map([
@@ -137,6 +149,7 @@ export function parseCliArgs(argv) {
     ["--effort", "effort"],
     ["--review-target", "reviewTarget"],
     ["--codex-bin", "codexBin"],
+    ["--transport", "transport"],
   ]);
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -207,6 +220,9 @@ export function loadRequestFile(requestFilePath) {
     "skip_git_repo_check",
     "codexBin",
     "codex_bin",
+    "transport",
+    "queueClaimFile",
+    "queueAuthFile",
   ]);
   for (const key of Object.keys(parsed)) {
     if (!allowedKeys.has(key)) {
@@ -233,6 +249,9 @@ export function loadRequestFile(requestFilePath) {
     reviewTarget: parsed.reviewTarget ?? parsed.review_target,
     skipGitRepoCheck: Boolean(parsed.skipGitRepoCheck ?? parsed.skip_git_repo_check ?? false),
     codexBin: parsed.codexBin ?? parsed.codex_bin,
+    transport: parsed.transport,
+    queueClaimFile: parsed.queueClaimFile,
+    queueAuthFile: parsed.queueAuthFile,
     _requestFilePath: resolved,
   };
 }
@@ -259,6 +278,7 @@ export function mergeRequestOptions(cliOpts) {
     ...(cliOpts.effort !== undefined ? { effort: cliOpts.effort } : {}),
     ...(cliOpts.reviewTarget !== undefined ? { reviewTarget: cliOpts.reviewTarget } : {}),
     ...(cliOpts.codexBin !== undefined ? { codexBin: cliOpts.codexBin } : {}),
+    ...(cliOpts.transport !== undefined ? { transport: cliOpts.transport } : {}),
     skipGitRepoCheck: Boolean(fromFile.skipGitRepoCheck || cliOpts.skipGitRepoCheck),
   };
 }
@@ -445,6 +465,13 @@ export function validateAndNormalizeOptions(rawOpts, existingState = null) {
     : path.join(path.dirname(outputFile), `${eventsPrefix}-events.jsonl`);
   validateArtifactPath(eventsFile, "--events-file", [["--output-file", outputFile], ...protectedPaths]);
 
+  const transport = rawOpts.transport ?? process.env.CODEX_RUNNER_TRANSPORT ?? "auto";
+  if (!VALID_TRANSPORTS.has(transport)) {
+    throw new Error(
+      `Invalid --transport "${transport}". Expected one of: ${[...VALID_TRANSPORTS].join(", ")}.`,
+    );
+  }
+
   return {
     action,
     cwd,
@@ -465,6 +492,33 @@ export function validateAndNormalizeOptions(rawOpts, existingState = null) {
     ...lastRunExpectation,
     skipGitRepoCheck: Boolean(rawOpts.skipGitRepoCheck || (action === "resume" && state?.skipGitRepoCheck)),
     codexBin: rawOpts.codexBin ?? process.env.CODEX_RUNNER_BIN ?? null,
+    transport,
+  };
+}
+
+export function buildAppServerModeConfig(mode) {
+  if (mode === "auto-review") {
+    return {
+      sandbox: "workspace-write",
+      approvalPolicy: "on-request",
+      approvalsReviewer: "auto_review",
+    };
+  }
+  if (mode === "workspace-write") {
+    return {
+      sandbox: "workspace-write",
+      approvalPolicy: "never",
+    };
+  }
+  if (mode === "danger-full-access") {
+    return {
+      sandbox: "danger-full-access",
+      approvalPolicy: "never",
+    };
+  }
+  return {
+    sandbox: "read-only",
+    approvalPolicy: "never",
   };
 }
 
@@ -627,6 +681,7 @@ export function createJsonlFramer({
   maxLineBytes = DEFAULT_MAX_LINE_BYTES,
   onLine,
   onOversized = () => {},
+  onOversizedFrame = () => {},
 }) {
   const decoder = new StringDecoder("utf8");
   let buffered = "";
@@ -669,6 +724,7 @@ export function createJsonlFramer({
           discardedBytes = bufferedBytes + tailBytes;
           buffered = "";
           bufferedBytes = 0;
+          onOversizedFrame(discardedBytes);
         } else {
           buffered += tail;
           bufferedBytes += tailBytes;
@@ -679,6 +735,7 @@ export function createJsonlFramer({
       const segment = text.slice(start, nlIndex);
       const segmentBytes = Buffer.byteLength(segment, "utf8");
       if (bufferedBytes + segmentBytes > maxLineBytes) {
+        onOversizedFrame(bufferedBytes + segmentBytes);
         onOversized(bufferedBytes + segmentBytes);
         buffered = "";
         bufferedBytes = 0;
@@ -756,43 +813,48 @@ export function readStateFile(stateFile) {
   }
 }
 
-export function writeStateFileAtomic(stateFile, data) {
+export function writeStateFileAtomic(stateFile, data, directoryIsSafe = null) {
   if (!stateFile) {
     return;
   }
-  fs.mkdirSync(path.dirname(stateFile), { recursive: true });
-  const tmpFile = `${stateFile}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+  const dir = path.dirname(stateFile);
+  const verifyDirectory = () => {
+    if (directoryIsSafe && !directoryIsSafe()) throw new Error(`Unsafe directory: ${dir}`);
+  };
+  if (!directoryIsSafe) fs.mkdirSync(dir, { recursive: true });
+  const tmpFile = path.join(dir, `.tmp-${process.pid}-${crypto.randomBytes(8).toString("hex")}`);
   const serialized = `${JSON.stringify(data, null, 2)}\n`;
-  fs.writeFileSync(tmpFile, serialized, { encoding: "utf8", mode: 0o600 });
-  if (process.platform !== "win32") {
-    try {
-      fs.chmodSync(tmpFile, 0o600);
-    } catch {
-      // The creation mode already restricts access to the owner.
-    }
-  }
-
-  let lastErr = null;
-  for (let attempt = 0; attempt < RENAME_RETRIES; attempt += 1) {
-    try {
-      fs.renameSync(tmpFile, stateFile);
-      return;
-    } catch (err) {
-      lastErr = err;
-      if (err && (err.code === "EPERM" || err.code === "EACCES" || err.code === "EBUSY")) {
-        sleepSync(20 * (attempt + 1));
-        continue;
-      }
-      break;
-    }
-  }
-
+  verifyDirectory();
+  const fd = fs.openSync(tmpFile, "wx", 0o600);
   try {
-    fs.unlinkSync(tmpFile);
-  } catch {
-    // ignore cleanup error
+    try {
+      if (process.platform !== "win32") {
+        try { fs.fchmodSync(fd, 0o600); } catch {}
+      }
+      fs.writeFileSync(fd, serialized, "utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
+
+    for (let attempt = 0; attempt < RENAME_RETRIES; attempt += 1) {
+      try {
+        verifyDirectory();
+        fs.renameSync(tmpFile, stateFile);
+        return;
+      } catch (err) {
+        if (attempt === RENAME_RETRIES - 1 || !["EPERM", "EACCES", "EBUSY"].includes(err.code)) throw err;
+        sleepSync(20 * (attempt + 1));
+      }
+    }
+  } catch (err) {
+    try {
+      verifyDirectory();
+      fs.unlinkSync(tmpFile);
+    } catch {
+      // Ignore cleanup errors.
+    }
+    throw err;
   }
-  throw lastErr;
 }
 
 function readLockOwner(lockPath) {
@@ -1169,11 +1231,554 @@ function normalizeActivityEvent(event) {
 function normalizeUsage(usage) {
   return usage && typeof usage === "object"
     ? {
-        inputTokens: Number(usage.input_tokens) || 0,
-        cachedInputTokens: Number(usage.cached_input_tokens) || 0,
-        outputTokens: Number(usage.output_tokens) || 0,
+        inputTokens: Number(usage.input_tokens ?? usage.inputTokens) || 0,
+        cachedInputTokens: Number(usage.cached_input_tokens ?? usage.cachedInputTokens) || 0,
+        outputTokens: Number(usage.output_tokens ?? usage.outputTokens) || 0,
       }
     : null;
+}
+
+function extractUserInputText(content) {
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((part) => (part && typeof part === "object" && typeof part.text === "string" ? part.text : ""))
+    .filter(Boolean)
+    .join("\n");
+}
+
+function extractReasoningText(item) {
+  const parts = [];
+  for (const field of [item?.summary, item?.content]) {
+    if (typeof field === "string" && field.trim()) {
+      parts.push(field.trim());
+    } else if (Array.isArray(field)) {
+      for (const entry of field) {
+        if (typeof entry === "string" && entry.trim()) parts.push(entry.trim());
+        else if (entry && typeof entry === "object" && typeof entry.text === "string" && entry.text.trim()) {
+          parts.push(entry.text.trim());
+        }
+      }
+    }
+  }
+  return parts.join("\n");
+}
+
+export function normalizeAppServerNotification(method, params, context = {}) {
+  if (!params || typeof params !== "object") return null;
+  if (method === "turn/started") {
+    const turnId = typeof params.turn?.id === "string" ? params.turn.id : null;
+    return { type: "turn.started", ...(turnId ? { turnId } : {}) };
+  }
+  if (method === "error") {
+    if (params.willRetry === true) return null;
+    const message = params.error?.message ?? params.message ?? "error";
+    return { type: "error", message: utf8Preview(message, 8 * 1024) || "error" };
+  }
+  if (method !== "item/started" && method !== "item/completed") return null;
+
+  const phase = method === "item/started" ? "started" : "completed";
+  const item = params.item;
+  if (!item || typeof item !== "object" || typeof item.type !== "string") return null;
+  const base = { type: "item", phase, ...(typeof item.id === "string" ? { itemId: item.id } : {}) };
+  const status = typeof item.status === "string" ? item.status : null;
+
+  switch (item.type) {
+    case "userMessage": {
+      if (phase !== "completed") return null;
+      const isSteer = typeof item.clientId === "string" && item.clientId.startsWith("steer:");
+      const isExtra = Boolean(context.seenInitialUserMessage);
+      if (!isSteer && !isExtra) return null;
+      const text = extractUserInputText(item.content);
+      if (!text.trim()) return null;
+      return {
+        ...base,
+        kind: "user_steer",
+        promptSource: "panel_user",
+        text: utf8Preview(text, 16 * 1024),
+      };
+    }
+    case "commandExecution":
+      return {
+        ...base,
+        kind: "command",
+        command: typeof item.command === "string" ? item.command : null,
+        status,
+        exitCode: Number.isInteger(item.exitCode) ? item.exitCode : null,
+        outputPreview: utf8Preview(item.aggregatedOutput ?? "", 4 * 1024),
+      };
+    case "fileChange":
+      return {
+        ...base,
+        kind: "file_change",
+        status,
+        changes: Array.isArray(item.changes)
+          ? item.changes
+              .filter((change) => typeof change?.path === "string")
+              .map((change) => {
+                const kind = typeof change.kind === "string"
+                  ? change.kind
+                  : typeof change.kind?.type === "string"
+                    ? change.kind.type
+                    : undefined;
+                return { path: change.path, ...(kind ? { kind } : {}) };
+              })
+          : [],
+      };
+    case "reasoning": {
+      const text = extractReasoningText(item);
+      if (!text && phase === "started") return null;
+      return { ...base, kind: "reasoning", text: utf8Preview(text, 8 * 1024) };
+    }
+    case "agentMessage": {
+      const text = typeof item.text === "string" ? item.text : "";
+      if (!text && phase === "started") return null;
+      return {
+        ...base,
+        kind: "agent_message",
+        ...(typeof item.phase === "string" ? { messagePhase: item.phase } : {}),
+        text: utf8Preview(text, 16 * 1024),
+      };
+    }
+    case "mcpToolCall":
+      return {
+        ...base,
+        kind: "tool",
+        name: [item.server, item.tool].filter(Boolean).join("/") || "mcp",
+        status,
+      };
+    case "webSearch":
+      return {
+        ...base,
+        kind: "tool",
+        name: typeof item.query === "string" && item.query ? `webSearch: ${safeString(item.query, 80)}` : "webSearch",
+        status,
+      };
+    case "hookPrompt":
+      return null;
+    default: {
+      const name = item.tool ?? item.name ?? item.type;
+      return { ...base, kind: "tool", name: typeof name === "string" ? name : item.type, status };
+    }
+  }
+}
+
+function buildServerRequestReply(method) {
+  switch (method) {
+    case "item/commandExecution/requestApproval":
+    case "item/fileChange/requestApproval":
+      return { result: { decision: "decline" } };
+    case "item/permissions/requestApproval":
+      return { result: { permissions: {}, scope: "turn" } };
+    case "item/tool/requestUserInput":
+      return { result: { answers: {} } };
+    case "mcpServer/elicitation/request":
+      return { result: { action: "decline" } };
+    case "execCommandApproval":
+    case "applyPatchApproval":
+      return { result: { decision: "denied" } };
+    default:
+      return { error: { code: -32601, message: `Unsupported server request in headless runner: ${method}` } };
+  }
+}
+
+function sha256(text) {
+  return crypto.createHash("sha256").update(text).digest("hex");
+}
+
+function sameFile(left, right) {
+  return left.dev === right.dev && left.ino === right.ino;
+}
+
+function isInsidePath(filePath, directory) {
+  const relative = path.relative(directory, filePath);
+  return relative === "" ||
+    (relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative));
+}
+
+function isThreadDirControlSafe(threadDir, cwd, options) {
+  if (!threadDir || !cwd) return false;
+  try {
+    const realThreadDir = fs.realpathSync.native(threadDir);
+    const realCwd = fs.realpathSync.native(cwd);
+    if (isInsidePath(realThreadDir, realCwd)) return false;
+    if (options.allowTmpControl === true || process.env.CODEX_RUNNER_ALLOW_TMP_CONTROL === "1") {
+      return true;
+    }
+    for (const tmp of ["/tmp", os.tmpdir()]) {
+      try {
+        if (isInsidePath(realThreadDir, fs.realpathSync.native(tmp))) return false;
+      } catch (err) {
+        if (err.code !== "ENOENT") return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function watchCanonicalDirectory(directory, parentIsSafe = () => true) {
+  let expected;
+  return () => {
+    try {
+      if (!parentIsSafe() || fs.realpathSync.native(directory) !== directory) return false;
+      const current = fs.lstatSync(directory, { bigint: true });
+      if (!current.isDirectory() || (expected && !sameFile(expected, current))) return false;
+      expected ??= current;
+      return true;
+    } catch {
+      return false;
+    }
+  };
+}
+
+function readSafeJsonFile(filePath, canonicalSubdir, directoryIsSafe, { touch = false } = {}) {
+  let fd;
+  try {
+    if (!directoryIsSafe()) return null;
+    const info = fs.lstatSync(filePath, { bigint: true });
+    if (!info.isFile() || info.nlink !== 1n) return null;
+    const { O_RDONLY, O_NOFOLLOW = 0, O_NONBLOCK = 0 } = fs.constants;
+    fd = fs.openSync(filePath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    const opened = fs.fstatSync(fd, { bigint: true });
+    const realFile = fs.realpathSync.native(filePath);
+    if (!opened.isFile() || opened.nlink !== 1n || !sameFile(opened, info) ||
+        !realFile.startsWith(canonicalSubdir + path.sep) || realFile !== filePath ||
+        !directoryIsSafe()) {
+      return null;
+    }
+    if (touch) {
+      const now = new Date();
+      fs.futimesSync(fd, now, now);
+    }
+    const parsed = JSON.parse(fs.readFileSync(fd, "utf8"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+}
+
+function unlinkQueueOrControlFile(filePath, directoryIsSafe) {
+  try {
+    if (!directoryIsSafe()) return false;
+    fs.unlinkSync(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function writeControlAck(controlDir, directoryIsSafe, id, payload) {
+  try {
+    writeStateFileAtomic(path.join(controlDir, `ack-${id}.json`), {
+      id, ...payload, ts: new Date().toISOString(),
+    }, directoryIsSafe);
+  } catch {
+    // Best-effort acknowledgment.
+  }
+}
+
+function createControlInbox({ threadDir, threadIsSafe, runId, onSteer, onInterrupt }) {
+  if (!threadDir) {
+    return { start() {}, stop() {}, sweepPending() {} };
+  }
+  const controlDir = path.join(threadDir, "control");
+  const directoryIsSafe = watchCanonicalDirectory(controlDir, threadIsSafe);
+  const processing = new Set();
+  let timer = null;
+  let stopped = false;
+  let nextPruneAt = 0;
+
+  const listControlFiles = () => {
+    try {
+      return directoryIsSafe() ? fs.readdirSync(controlDir).sort() : [];
+    } catch {
+      return [];
+    }
+  };
+  const tryUnlink = (filePath) => unlinkQueueOrControlFile(filePath, directoryIsSafe);
+  const ack = (id, payload) => writeControlAck(controlDir, directoryIsSafe, id, payload);
+
+  const pollOnce = () => {
+    if (stopped) return;
+    const now = Date.now();
+    const pruneAcks = now >= nextPruneAt;
+    if (pruneAcks) nextPruneAt = now + 5000;
+    for (const name of listControlFiles()) {
+      if (pruneAcks && /^ack-[a-zA-Z0-9_-]{1,64}\.json$/.test(name)) {
+        const ackPath = path.join(controlDir, name);
+        try {
+          if (directoryIsSafe() && now - fs.lstatSync(ackPath).mtimeMs > CONTROL_ACK_TIMEOUT_MS) {
+            tryUnlink(ackPath);
+          }
+        } catch {
+          // An acknowledgment may have already been collected.
+        }
+        continue;
+      }
+      if (processing.has(name)) continue;
+      const steerMatch = CONTROL_STEER_RE.exec(name);
+      const interruptMatch = CONTROL_INTERRUPT_RE.exec(name);
+      if (!steerMatch && !interruptMatch) continue;
+      const fullPath = path.join(controlDir, name);
+      const payload = readSafeJsonFile(fullPath, controlDir, directoryIsSafe);
+      if (!payload) {
+        tryUnlink(fullPath);
+        continue;
+      }
+      const id = (steerMatch ?? interruptMatch)[1];
+      if (payload.runId && payload.runId !== runId) {
+        tryUnlink(fullPath);
+        ack(id, {
+          ok: false,
+          code: "turn_inactive",
+          error: "Target turn is no longer active.",
+        });
+        continue;
+      }
+      processing.add(name);
+      if (interruptMatch) {
+        if (!tryUnlink(fullPath)) {
+          processing.delete(name);
+          continue;
+        }
+        Promise.resolve(onInterrupt(id, payload))
+          .then((outcome) => ack(id, outcome ?? { ok: true }))
+          .catch((err) => ack(id, { ok: false, code: "interrupt_failed", error: err.message }))
+          .finally(() => processing.delete(name));
+      } else {
+        Promise.resolve(onSteer(id, payload))
+          .then((outcome) => {
+            if (outcome === "defer") return;
+            tryUnlink(fullPath);
+            ack(id, outcome ?? { ok: true });
+          })
+          .catch((err) => {
+            tryUnlink(fullPath);
+            ack(id, { ok: false, code: "steer_failed", error: err.message });
+          })
+          .finally(() => processing.delete(name));
+      }
+    }
+  };
+
+  return {
+    start() {
+      if (timer || stopped) return;
+      timer = setInterval(pollOnce, CONTROL_POLL_INTERVAL_MS);
+      timer.unref?.();
+      pollOnce();
+    },
+    stop() {
+      stopped = true;
+      clearInterval(timer);
+      timer = null;
+    },
+    sweepPending() {
+      for (const name of listControlFiles()) {
+        if (processing.has(name)) continue;
+        const match = CONTROL_STEER_RE.exec(name) ?? CONTROL_INTERRUPT_RE.exec(name);
+        if (!match) continue;
+        const fullPath = path.join(controlDir, name);
+        const payload = readSafeJsonFile(fullPath, controlDir, directoryIsSafe);
+        if (!payload || !payload.runId || payload.runId === runId) {
+          tryUnlink(fullPath);
+          ack(match[1], {
+            ok: false,
+            code: "turn_inactive",
+            error: "Turn has already finished.",
+          });
+        }
+      }
+    },
+  };
+}
+
+function trustedAuthDirectory(options) {
+  return path.resolve(options.trustedAuthDir || process.env.CODEX_RUNNER_TRUSTED_AUTH_DIR ||
+    path.join(os.homedir(), ".gemini", "config", "plugin-data", "codex-as-subagent", "full-access-queue"));
+}
+
+function validateQueueAuthorization(threadDir, cwd, itemId, item, options) {
+  const directory = trustedAuthDirectory(options);
+  const directoryIsSafe = watchCanonicalDirectory(directory);
+  if (item.id !== itemId || !directoryIsSafe() ||
+      !isThreadDirControlSafe(directory, cwd, options)) return null;
+  const filePath = path.join(directory, `${sha256(`${threadDir}:${itemId}`)}.json`);
+  const record = readSafeJsonFile(filePath, directory, directoryIsSafe);
+  if (record?.id !== itemId || record.threadDir !== threadDir ||
+      record.mode !== "danger-full-access" || record.promptSha256 !== sha256(item.prompt) ||
+      (item.createdAt !== undefined && record.createdAt !== item.createdAt) ||
+      typeof record.createdAt !== "string" || typeof record.expiresAt !== "string" ||
+      !Number.isFinite(Date.parse(record.createdAt)) || !(Date.parse(record.expiresAt) > Date.now())) {
+    return null;
+  }
+  return { filePath, directoryIsSafe };
+}
+
+function restoreQueueClaim(claimFile, queueIsSafe) {
+  if (!claimFile) return false;
+  const queueDir = path.dirname(claimFile);
+  const srcPath = path.join(queueDir, path.basename(claimFile).slice(QUEUE_CLAIM_PREFIX.length));
+  try {
+    if (!queueIsSafe()) return false;
+    const info = fs.lstatSync(claimFile);
+    if (!info.isFile() || info.nlink !== 1 || fs.realpathSync.native(claimFile) !== claimFile) return false;
+    if (fs.lstatSync(srcPath, { throwIfNoEntry: false })) return false;
+    if (!queueIsSafe()) return false;
+    fs.renameSync(claimFile, srcPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function consumeQueueClaim(claimFile, queueIsSafe, authFile) {
+  if (authFile && !unlinkQueueOrControlFile(authFile.filePath, authFile.directoryIsSafe)) {
+    throw new Error(`Queued turn authorization could not be consumed: ${authFile.filePath}`);
+  }
+  if (!unlinkQueueOrControlFile(claimFile, queueIsSafe)) {
+    throw new Error(`Queued turn claim could not be consumed: ${claimFile}`);
+  }
+}
+
+function queueItemMode(item) {
+  return VALID_MODES.has(item.mode) ? item.mode : "auto-review";
+}
+
+async function dispatchNextQueuedTurn(opts, runId, threadIsSafe, options, safeWriteErr) {
+  const { stateFile, cwd, codexBin, transport, skipGitRepoCheck } = opts;
+  const threadDir = path.dirname(stateFile);
+  const queueDir = path.join(threadDir, "queue");
+  const queueIsSafe = watchCanonicalDirectory(queueDir, threadIsSafe);
+  const listQueue = () => queueIsSafe() ? fs.readdirSync(queueDir) : [];
+
+  let entries;
+  try {
+    for (const name of listQueue()) {
+      if (!name.startsWith(QUEUE_CLAIM_PREFIX) ||
+          !QUEUE_FILE_RE.test(name.slice(QUEUE_CLAIM_PREFIX.length))) continue;
+      const claimFile = path.join(queueDir, name);
+      try {
+        if (queueIsSafe() && Date.now() - fs.lstatSync(claimFile).mtimeMs > QUEUE_CLAIM_TIMEOUT_MS) {
+          restoreQueueClaim(claimFile, queueIsSafe);
+        }
+      } catch {
+        // Another runner may have accepted the claim.
+      }
+    }
+    entries = listQueue().filter((name) => QUEUE_FILE_RE.test(name)).sort();
+  } catch {
+    return null;
+  }
+
+  for (const name of entries) {
+    const srcPath = path.join(queueDir, name);
+    const claimedPath = path.join(queueDir, QUEUE_CLAIM_PREFIX + name);
+    try {
+      if (!queueIsSafe() || fs.lstatSync(claimedPath, { throwIfNoEntry: false })) continue;
+      const info = fs.lstatSync(srcPath);
+      if (!info.isFile() || info.nlink !== 1 || !queueIsSafe()) continue;
+      fs.renameSync(srcPath, claimedPath);
+    } catch {
+      continue;
+    }
+
+    const item = readSafeJsonFile(claimedPath, queueDir, queueIsSafe, { touch: true });
+    if (!item || typeof item.prompt !== "string" || !item.prompt.trim()) {
+      unlinkQueueOrControlFile(claimedPath, queueIsSafe);
+      continue;
+    }
+
+    const mode = queueItemMode(item);
+    let authFile;
+    if (mode === "danger-full-access") {
+      const itemId = name.slice(0, -".json".length);
+      authFile = validateQueueAuthorization(threadDir, cwd, itemId, item, options);
+      if (!authFile) {
+        safeWriteErr(`[codex-runner] refusing full-access queue item ${itemId}: missing or invalid trusted authorization`);
+        unlinkQueueOrControlFile(claimedPath, queueIsSafe);
+        continue;
+      }
+    }
+
+    const stem = `turn-${Date.now()}-q-${crypto.randomBytes(4).toString("hex")}`;
+    const requestFile = path.join(threadDir, `${stem}-request.json`);
+    const request = {
+      action: "resume",
+      cwd,
+      mode,
+      promptSource: VALID_PROMPT_SOURCES.has(item.promptSource) ? item.promptSource : "panel_user",
+      ...(typeof item.model === "string" && item.model ? { model: item.model } : {}),
+      ...(VALID_EFFORTS.has(item.effort) ? { effort: item.effort } : {}),
+      ...(skipGitRepoCheck ? { skipGitRepoCheck: true } : {}),
+      ...(codexBin ? { codexBin } : {}),
+      ...(transport ? { transport } : {}),
+      stateFile,
+      expectedLastRunId: runId,
+      outputFile: path.join(threadDir, `${stem}-output.md`),
+      eventsFile: path.join(threadDir, `${stem}-events.jsonl`),
+      prompt: item.prompt,
+      queueClaimFile: claimedPath,
+      ...(authFile ? { queueAuthFile: authFile.filePath } : {}),
+    };
+
+    let requestCreated = false;
+    try {
+      if (!queueIsSafe()) throw new Error(`Unsafe queue directory: ${queueDir}`);
+      const fd = fs.openSync(requestFile, "wx", 0o600);
+      requestCreated = true;
+      try {
+        fs.writeFileSync(fd, `${JSON.stringify(request)}\n`, "utf8");
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch (err) {
+      safeWriteErr(`[codex-runner] queue request write failed: ${err.message}`);
+      if (requestCreated) unlinkQueueOrControlFile(requestFile, threadIsSafe);
+      restoreQueueClaim(claimedPath, queueIsSafe);
+      return null;
+    }
+
+    try {
+      const env = { ...process.env, ELECTRON_RUN_AS_NODE: "1" };
+      if (options.allowTmpControl === true) env.CODEX_RUNNER_ALLOW_TMP_CONTROL = "1";
+      if (options.trustedAuthDir) env.CODEX_RUNNER_TRUSTED_AUTH_DIR = trustedAuthDirectory(options);
+      delete env.NODE_OPTIONS;
+      delete env.ANTIGRAVITY_SIDECAR_UI_TOKEN;
+      delete env.ANTIGRAVITY_CSRF_TOKEN;
+      if (!queueIsSafe()) throw new Error(`Unsafe queue directory: ${queueDir}`);
+      const spawnRunner = options.spawnQueueRunner ?? spawn;
+      const nextChild = spawnRunner(process.execPath, [SELF_SCRIPT_PATH, "--request-file", requestFile], {
+        cwd,
+        detached: true,
+        stdio: "ignore",
+        shell: false,
+        windowsHide: true,
+        env,
+      });
+      await new Promise((resolve, reject) => {
+        nextChild.on("error", reject);
+        nextChild.once("spawn", () => {
+          nextChild.on("error", () => {});
+          nextChild.off("error", reject);
+          resolve();
+        });
+      });
+      nextChild.unref();
+      return { stem, requestFile };
+    } catch (err) {
+      safeWriteErr(`[codex-runner] queue dispatch spawn failed: ${err.message}`);
+      unlinkQueueOrControlFile(requestFile, threadIsSafe);
+      restoreQueueClaim(claimedPath, queueIsSafe);
+      return null;
+    }
+  }
+  return null;
 }
 
 function formatProgressEvent(event) {
@@ -1328,6 +1933,42 @@ function terminateChildTree(
   })();
 }
 
+function isInsideGitRepo(dir) {
+  let ancestor = fs.realpathSync.native(dir);
+  while (true) {
+    const git = fs.statSync(path.join(ancestor, ".git"), { throwIfNoEntry: false });
+    if (git?.isDirectory() || git?.isFile()) return true;
+    const parent = path.dirname(ancestor);
+    if (parent === ancestor) return false;
+    ancestor = parent;
+  }
+}
+
+function removeExistingOutput(filePath) {
+  const info = fs.lstatSync(filePath, { throwIfNoEntry: false });
+  if (!info) return;
+  if (!info.isFile()) throw new Error(`--output-file must be a regular file: ${filePath}`);
+  fs.unlinkSync(filePath);
+}
+
+function bindAppServerOutput(filePath) {
+  const canonicalPath = path.join(fs.realpathSync.native(path.dirname(filePath)), path.basename(filePath));
+  const { O_CREAT, O_EXCL, O_WRONLY, O_NOFOLLOW = 0 } = fs.constants;
+  const fd = fs.openSync(filePath, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600);
+  try {
+    return { fd, canonicalPath, info: fs.fstatSync(fd, { bigint: true }) };
+  } catch (err) {
+    fs.closeSync(fd);
+    throw err;
+  }
+}
+
+function isBoundOutput(filePath, boundOutput) {
+  const info = fs.lstatSync(filePath, { bigint: true, throwIfNoEntry: false });
+  return info?.isFile() && info.nlink === 1n && sameFile(info, boundOutput.info) &&
+    fs.realpathSync.native(filePath) === boundOutput.canonicalPath;
+}
+
 export async function runCodex(rawInputOpts, io = {}) {
   const rawOut = io.writeOut ?? ((line) => process.stdout.write(`${line}\n`));
   const rawErr = io.writeErr ?? ((line) => process.stderr.write(`${line}\n`));
@@ -1342,16 +1983,45 @@ export async function runCodex(rawInputOpts, io = {}) {
   const runId = `run-${Date.now()}-${crypto.randomBytes(12).toString("hex")}`;
 
   const rawOpts = mergeRequestOptions(rawInputOpts);
-  const { hasExpectedLastRunId, expectedLastRunId } = normalizeLastRunExpectation(rawOpts);
+  const trustOptions = {
+    allowTmpControl: io.allowTmpControl ?? rawOpts.allowTmpControl,
+    trustedAuthDir: io.trustedAuthDir ?? rawOpts.trustedAuthDir,
+    spawnQueueRunner: io.spawnQueueRunner,
+  };
   const canonicalStateFile = rawOpts.stateFile ? canonicalizePath(rawOpts.stateFile) : null;
-  const lock = acquireStateLock(canonicalStateFile);
+  const threadDir = canonicalStateFile ? path.dirname(canonicalStateFile) : null;
+  const threadIsCanonical = threadDir ? watchCanonicalDirectory(threadDir) : () => false;
+  let lock;
+  let claimFile;
+  let queueIsSafe;
+  let realCwd;
 
   let opts;
   let existingState;
   let promptBuffer;
   let codexArgs;
+  let authFile;
 
   try {
+    if (rawOpts.queueClaimFile !== undefined) {
+      const queueDir = threadDir && path.join(threadDir, "queue");
+      const suppliedClaim = rawOpts.queueClaimFile;
+      const claimName = typeof suppliedClaim === "string" ? path.basename(suppliedClaim) : "";
+      const rawCwd = rawOpts.cwd ?? readStateFile(canonicalStateFile)?.cwd;
+      realCwd = rawCwd && fs.realpathSync.native(rawCwd);
+      queueIsSafe = queueDir && watchCanonicalDirectory(queueDir,
+        () => threadIsCanonical() && isThreadDirControlSafe(threadDir, realCwd, trustOptions));
+      if (!queueIsSafe || !claimName.startsWith(QUEUE_CLAIM_PREFIX) ||
+          !QUEUE_FILE_RE.test(claimName.slice(QUEUE_CLAIM_PREFIX.length)) ||
+          suppliedClaim !== path.join(queueDir, claimName) || !queueIsSafe()) {
+        throw new Error("Invalid or unsafe queued turn claim.");
+      }
+      claimFile = suppliedClaim;
+    } else if (rawOpts.queueAuthFile !== undefined) {
+      throw new Error("Queued turn authorization requires a queue claim.");
+    }
+    const { hasExpectedLastRunId, expectedLastRunId } = normalizeLastRunExpectation(rawOpts);
+    lock = acquireStateLock(canonicalStateFile);
     existingState = readStateFile(canonicalStateFile);
     const turns = existingState?.turns;
     const actualLastRunId = Array.isArray(turns) ? (turns.at(-1)?.runId ?? null) : null;
@@ -1370,7 +2040,11 @@ export async function runCodex(rawInputOpts, io = {}) {
     }
 
     opts = validateAndNormalizeOptions(rawOpts, existingState);
-    codexArgs = buildCodexArgs(opts);
+    realCwd = fs.realpathSync.native(opts.cwd);
+    if (opts.action !== "review" && !opts.skipGitRepoCheck && !isInsideGitRepo(realCwd)) {
+      throw new Error("Not inside a trusted Git repository; pass --skip-git-repo-check to run here.");
+    }
+    codexArgs = buildCodexArgs({ ...opts, cwd: realCwd });
     if (opts.promptFile) {
       promptBuffer = fs.readFileSync(opts.promptFile);
     } else if (opts.inlinePrompt !== null) {
@@ -1380,11 +2054,29 @@ export async function runCodex(rawInputOpts, io = {}) {
     }
 
     fs.mkdirSync(path.dirname(opts.outputFile), { recursive: true });
+    if (claimFile) {
+      const queueDir = path.dirname(claimFile);
+      const item = readSafeJsonFile(claimFile, queueDir, queueIsSafe);
+      if (typeof item?.prompt !== "string" || !item.prompt.trim() || opts.action !== "resume" ||
+          opts.inlinePrompt !== item.prompt || opts.mode !== queueItemMode(item)) {
+        throw new Error("Queued turn request does not match its claim.");
+      }
+      if (opts.mode === "danger-full-access") {
+        const itemId = path.basename(claimFile).slice(QUEUE_CLAIM_PREFIX.length, -".json".length);
+        authFile = validateQueueAuthorization(threadDir, realCwd, itemId, item, trustOptions);
+        if (!authFile || rawOpts.queueAuthFile !== authFile.filePath) {
+          unlinkQueueOrControlFile(claimFile, queueIsSafe);
+          throw new Error(`Refusing full-access queue item ${itemId}: missing or invalid trusted authorization.`);
+        }
+      }
+    }
   } catch (err) {
+    restoreQueueClaim(claimFile, queueIsSafe);
     lock?.release();
     throw err;
   }
 
+  const threadIsSafe = () => threadIsCanonical() && isThreadDirControlSafe(threadDir, realCwd, trustOptions);
   // Only inherit a prior sessionId on resume; fresh exec/review must wait for thread.started
   let sessionId = opts.action === "resume" ? opts.sessionId : null;
   const startedAt = new Date().toISOString();
@@ -1449,11 +2141,20 @@ export async function runCodex(rawInputOpts, io = {}) {
   let lastReportedError = null;
   let usage = null;
   let lastAgentMessage = null;
+  let lastFinalAnswer = null;
   let stderrTail = "";
   let finalized = false;
   let internalError = null;
   let childPid = null;
   let terminationPromise = null;
+  let activeTransport = opts.action === "review" || opts.transport === "exec" ? "exec" : "app-server";
+  let activeTurnId = null;
+  let externalInterruptRequested = false;
+  let shuttingDownAppServer = false;
+  let appServerOutcome = null;
+  let appServerFrameTooLarge = false;
+  let child = null;
+  let boundOutput = null;
 
   const persistState = (patch) => {
     if (!opts.stateFile) {
@@ -1466,52 +2167,38 @@ export async function runCodex(rawInputOpts, io = {}) {
       model: opts.model,
       effort: opts.effort,
       action: opts.action,
+      transport: activeTransport,
       outputFile: opts.outputFile,
       ...(opts.skipGitRepoCheck ? { skipGitRepoCheck: true } : {}),
       updatedAt: new Date().toISOString(),
-      turns: [...previousTurns, { ...turn, sessionId, journalError: journal.error }],
+      turns: [...previousTurns, { ...turn, sessionId, transport: activeTransport, journalError: journal.error }],
       ...(journal.error === null ? {} : { journalError: journal.error }),
       ...patch,
     };
     writeStateFileAtomic(opts.stateFile, nextState);
   };
 
-  const persistRunningState = () => persistState({
-    status: "running",
-    activeRun: { ...runDetails, pid: process.pid, childPid },
-  });
-
-  let child;
-  try {
-    persistRunningState();
-    try {
-      rawOut(`[codex-runner] accepted runId=${runId}`);
-    } catch {
-      // ignore closed stdout when detached
-    }
-    const resolvedCmd = resolveCodexCommand({ codexBin: opts.codexBin });
-    if (isSymlinkPath(opts.outputFile)) {
-      throw new Error(`--output-file must not be a symbolic link: ${opts.outputFile}`);
-    }
-    if (fs.existsSync(opts.outputFile)) {
-      fs.unlinkSync(opts.outputFile);
-    }
-    child = spawn(resolvedCmd.command, [...resolvedCmd.prefixArgs, ...codexArgs], {
-      cwd: opts.cwd,
-      stdio: ["pipe", "pipe", "pipe"],
-      shell: false,
-      detached: process.platform !== "win32",
-      windowsHide: true,
+  const persistRunningState = () => {
+    const canInterrupt = threadIsSafe();
+    persistState({
+      status: "running",
+      activeRun: {
+        ...runDetails,
+        transport: activeTransport,
+        turnId: activeTurnId,
+        canSteer: canInterrupt && activeTransport === "app-server" && Boolean(activeTurnId && sessionId),
+        canInterrupt,
+        pid: process.pid,
+        childPid,
+      },
     });
-  } catch (err) {
-    internalError = err;
-  }
+  };
 
   const startTermination = () => {
-    if (!terminationPromise) {
+    if (!terminationPromise && child) {
       terminationPromise = terminateChildTree(child, { writeErr: safeWriteErr });
     }
-    return terminationPromise;
+    return terminationPromise ?? Promise.resolve();
   };
 
   const abortOnInternalError = (err) => {
@@ -1522,299 +2209,860 @@ export async function runCodex(rawInputOpts, io = {}) {
     }
   };
 
-  childPid = child?.pid ?? null;
-  if (childPid !== null) {
-    lock?.updateChildPid(childPid);
+  let receivedSignal = null;
+  const wasCancelled = () => externalInterruptRequested || receivedSignal !== null;
+  let activeInterruptHandler = () => {
+    startTermination();
+  };
+  const onParentSignal = (sig) => {
+    receivedSignal = sig;
+    activeInterruptHandler();
+  };
+  process.on("SIGINT", onParentSignal);
+  process.on("SIGTERM", onParentSignal);
+
+  let resolvedCmd = null;
+  try {
+    resolvedCmd = resolveCodexCommand({ codexBin: opts.codexBin });
+    removeExistingOutput(opts.outputFile);
+    if (activeTransport === "app-server") {
+      boundOutput = bindAppServerOutput(opts.outputFile);
+    }
+    persistRunningState();
+    if (claimFile) consumeQueueClaim(claimFile, queueIsSafe, authFile);
+    try {
+      rawOut(`[codex-runner] accepted runId=${runId}`);
+    } catch {
+      // ignore closed stdout when detached
+    }
+  } catch (err) {
+    restoreQueueClaim(claimFile, queueIsSafe);
+    internalError = err;
+  }
+
+  const spawnChild = (args) => {
+    const spawned = spawn(resolvedCmd.command, [...resolvedCmd.prefixArgs, ...args], {
+      cwd: realCwd,
+      stdio: ["pipe", "pipe", "pipe"],
+      shell: false,
+      detached: process.platform !== "win32",
+      windowsHide: true,
+    });
+    child = spawned;
+    terminationPromise = null;
+    childPid = spawned?.pid ?? null;
+    if (childPid !== null) {
+      lock?.updateChildPid(childPid);
+      try {
+        persistRunningState();
+      } catch (err) {
+        abortOnInternalError(err);
+      }
+    }
+    return spawned;
+  };
+
+  const runExecTransport = () => new Promise((resolveRun) => {
+    activeTransport = "exec";
+    activeTurnId = null;
     try {
       persistRunningState();
     } catch (err) {
       abortOnInternalError(err);
     }
-  }
 
-  let receivedSignal = null;
-  const onParentSignal = (sig) => {
-    receivedSignal = sig;
-    startTermination();
-  };
-  process.on("SIGINT", onParentSignal);
-  process.on("SIGTERM", onParentSignal);
-
-  const framer = createJsonlFramer({
-    maxLineBytes,
-    onLine: (line) => {
-      let event;
-      try {
-        event = JSON.parse(line);
-      } catch {
-        rawOut(`[codex] ${line.slice(0, 240)}`);
-        return;
-      }
-
-      if (!event || typeof event !== "object" || Array.isArray(event)) {
-        return;
-      }
-
-      if (event.type === "thread.started" && typeof event.thread_id === "string") {
-        sessionId = event.thread_id;
-        journal.append({ type: "session.bound", sessionId });
-        persistRunningState();
-      }
-
-      const activity = normalizeActivityEvent(event);
-      if (activity) {
-        journal.append(activity);
-        if (activity.type === "error") {
-          lastReportedError = activity.message;
-        }
-      }
-
-      if (
-        event.type === "item.completed" &&
-        event.item &&
-        typeof event.item === "object" &&
-        event.item.type === "agent_message" &&
-        typeof event.item.text === "string"
-      ) {
-        lastAgentMessage = event.item.text;
-      }
-
-      if (event.type === "turn.completed") {
-        turn.turnCompleted = true;
-        usage = normalizeUsage(event.usage);
-      }
-
-      if (event.type === "turn.failed") {
-        turnFailedMessage = safeString(event.error?.message ?? event.message ?? "turn.failed", 300);
-      }
-
-      const progress = formatProgressEvent(event);
-      if (progress) {
-        rawOut(progress);
-      }
-    },
-    onOversized: (byteCount) => {
-      rawOut(`[codex] skipped oversized JSONL event (${byteCount} bytes)`);
-    },
-  });
-
-  child?.stdout.on("data", (chunk) => {
+    let execChild;
     try {
-      framer.push(chunk);
+      execChild = spawnChild(codexArgs);
     } catch (err) {
-      abortOnInternalError(err);
-    }
-  });
-
-  const stderrDecoder = new StringDecoder("utf8");
-  child?.stderr.on("data", (chunk) => {
-    const text = stderrDecoder.write(chunk);
-    stderrTail += text;
-    if (stderrTail.length > MAX_STDERR_BYTES) {
-      stderrTail = stderrTail.slice(stderrTail.length - MAX_STDERR_BYTES);
-    }
-  });
-
-  child?.stdin.on("error", (err) => {
-    if (err && (err.code === "EPIPE" || err.code === "ERR_STREAM_DESTROYED")) {
+      internalError = err;
+      resolveRun({ exitCode: null, signal: null, spawnError: null });
       return;
     }
-    safeWriteErr(`[codex-runner] stdin error: ${err.message}`);
-  });
 
-  child?.stdin.end(promptBuffer ?? undefined);
+    const control = createControlInbox({
+      threadDir,
+      threadIsSafe,
+      runId,
+      onSteer: () => ({
+        ok: false,
+        code: "steer_unsupported",
+        error: "Active turn is using exec transport and cannot be steered mid-turn; queue or stop instead.",
+      }),
+      onInterrupt: () => {
+        externalInterruptRequested = true;
+        startTermination();
+        return { ok: true };
+      },
+    });
+    control.start();
 
-  return await new Promise((resolve, reject) => {
-    const finalize = async (exitCode, signal, spawnError = null) => {
-      if (finalized) {
-        return;
-      }
-      finalized = true;
-      process.off("SIGINT", onParentSignal);
-      process.off("SIGTERM", onParentSignal);
-
-      // Ensure any triggered tree/group termination completes before releasing state ownership
-      if (terminationPromise) {
+    const framer = createJsonlFramer({
+      maxLineBytes,
+      onLine: (line) => {
+        let event;
         try {
-          await terminationPromise;
+          event = JSON.parse(line);
         } catch {
-          // ignore
+          rawOut(`[codex] ${line.slice(0, 240)}`);
+          return;
         }
-      }
 
+        if (!event || typeof event !== "object" || Array.isArray(event)) {
+          return;
+        }
+
+        if (event.type === "thread.started" && typeof event.thread_id === "string") {
+          sessionId = event.thread_id;
+          journal.append({ type: "session.bound", sessionId });
+          persistRunningState();
+        }
+
+        const activity = normalizeActivityEvent(event);
+        if (activity) {
+          journal.append(activity);
+          if (activity.type === "error") {
+            lastReportedError = activity.message;
+          }
+        }
+
+        if (
+          event.type === "item.completed" &&
+          event.item &&
+          typeof event.item === "object" &&
+          event.item.type === "agent_message" &&
+          typeof event.item.text === "string"
+        ) {
+          lastAgentMessage = event.item.text;
+        }
+
+        if (event.type === "turn.completed") {
+          turn.turnCompleted = true;
+          usage = normalizeUsage(event.usage);
+        }
+
+        if (event.type === "turn.failed") {
+          turnFailedMessage = safeString(event.error?.message ?? event.message ?? "turn.failed", 300);
+        }
+
+        const progress = formatProgressEvent(event);
+        if (progress) {
+          rawOut(progress);
+        }
+      },
+      onOversized: (byteCount) => {
+        rawOut(`[codex] skipped oversized JSONL event (${byteCount} bytes)`);
+      },
+    });
+
+    const stderrDecoder = new StringDecoder("utf8");
+    execChild.stdout.on("data", (chunk) => {
+      try {
+        framer.push(chunk);
+      } catch (err) {
+        abortOnInternalError(err);
+      }
+    });
+    execChild.stderr.on("data", (chunk) => {
+      const text = stderrDecoder.write(chunk);
+      stderrTail += text;
+      if (stderrTail.length > MAX_STDERR_BYTES) {
+        stderrTail = stderrTail.slice(stderrTail.length - MAX_STDERR_BYTES);
+      }
+    });
+    execChild.stdin.on("error", (err) => {
+      if (err && (err.code === "EPIPE" || err.code === "ERR_STREAM_DESTROYED")) return;
+      safeWriteErr(`[codex-runner] stdin error: ${err.message}`);
+    });
+    execChild.stdin.end(promptBuffer ?? undefined);
+
+    let done = false;
+    const finishExec = (exitCode, signal, spawnError) => {
+      if (done) return;
+      done = true;
+      control.stop();
+      control.sweepPending();
       try {
         framer.end();
         stderrTail += stderrDecoder.end();
+      } catch (err) {
+        if (!internalError) internalError = err instanceof Error ? err : new Error(String(err));
+      }
+      resolveRun({ exitCode, signal, spawnError });
+    };
+
+    execChild.on("error", (err) => finishExec(null, null, err));
+    execChild.on("close", (code, signal) => finishExec(code, signal, null));
+  });
+
+  const runAppServerTransport = () => new Promise((resolveRun) => {
+    activeTransport = "app-server";
+    activeTurnId = null;
+
+    let appChild;
+    try {
+      appChild = spawnChild(["app-server", "--stdio"]);
+    } catch (err) {
+      internalError = err;
+      resolveRun({ exitCode: null, signal: null, spawnError: null });
+      return;
+    }
+
+    let initialized = false;
+    let done = false;
+    let nextRpcId = 1;
+    let seenInitialUserMessage = false;
+    let shutdownTimer = null;
+    const pendingRpc = new Map();
+    const agentDeltaBuffers = new Map();
+
+    const rejectAllPending = (err) => {
+      for (const entry of pendingRpc.values()) {
+        clearTimeout(entry.timer);
+        entry.reject(err);
+      }
+      pendingRpc.clear();
+    };
+
+    const writeJsonRpc = (payload) => {
+      if (!appChild?.stdin || appChild.stdin.destroyed || appChild.stdin.writableEnded) {
+        throw new Error("app-server stdin is closed");
+      }
+      appChild.stdin.write(`${JSON.stringify(payload)}\n`);
+    };
+
+    const rpc = (method, params, timeoutMs = 30_000) => new Promise((res, rej) => {
+      const id = nextRpcId++;
+      const timer = timeoutMs > 0
+        ? setTimeout(() => {
+            pendingRpc.delete(id);
+            rej(new Error(`app-server RPC "${method}" timed out after ${timeoutMs}ms`));
+          }, timeoutMs)
+        : null;
+      timer?.unref?.();
+      pendingRpc.set(id, { resolve: res, reject: rej, method, timer });
+      try {
+        writeJsonRpc({ jsonrpc: "2.0", id, method, params });
+      } catch (err) {
+        clearTimeout(timer);
+        pendingRpc.delete(id);
+        rej(err);
+      }
+    });
+
+    const beginGracefulShutdown = () => {
+      if (shuttingDownAppServer) return;
+      shuttingDownAppServer = true;
+      try {
+        if (!appChild.stdin.destroyed && !appChild.stdin.writableEnded) {
+          appChild.stdin.end();
+        }
+      } catch {
+        // ignore
+      }
+      shutdownTimer = setTimeout(() => {
+        startTermination();
+      }, 600);
+      shutdownTimer.unref?.();
+    };
+
+    const requestInterrupt = () => {
+      if (shuttingDownAppServer || appServerOutcome) return Promise.resolve();
+      if (sessionId && activeTurnId) {
+        return rpc("turn/interrupt", { threadId: sessionId, turnId: activeTurnId }, 4000).catch((err) => {
+          if (!appServerOutcome) {
+            startTermination();
+            throw err;
+          }
+        });
+      }
+      startTermination();
+      return Promise.resolve();
+    };
+
+    activeInterruptHandler = () => {
+      void requestInterrupt().catch(() => {});
+    };
+
+    const control = createControlInbox({
+      threadDir,
+      threadIsSafe,
+      runId,
+      onSteer: async (id, payload) => {
+        if (shuttingDownAppServer || appServerOutcome) {
+          return { ok: false, code: "turn_inactive", error: "Turn is no longer active." };
+        }
+        if (!sessionId || !activeTurnId) {
+          return "defer";
+        }
+        if (typeof payload.prompt !== "string" || !payload.prompt.trim()) {
+          return { ok: false, code: "invalid_input", error: "Empty steer prompt." };
+        }
+        const res = await rpc("turn/steer", {
+          threadId: sessionId,
+          expectedTurnId: activeTurnId,
+          clientUserMessageId: `steer:${id}`,
+          input: [{ type: "text", text: payload.prompt }],
+        }, 6000);
+        try {
+          rawOut(`[codex] steered turn ${activeTurnId}`);
+        } catch {
+          // ignore
+        }
+        return { ok: true, turnId: res?.turnId ?? activeTurnId };
+      },
+      onInterrupt: async () => {
+        externalInterruptRequested = true;
+        await requestInterrupt();
+        return { ok: true };
+      },
+    });
+
+    const canFallbackToExec = () =>
+      !done && !initialized && !wasCancelled() && !appServerFrameTooLarge && !internalError &&
+      opts.transport === "auto";
+
+    const fallbackToExecIfAllowed = async (reason) => {
+      if (!canFallbackToExec()) return;
+      done = true;
+      control.stop();
+      clearTimeout(shutdownTimer);
+      rejectAllPending(new Error(reason));
+      await startTermination();
+      if (wasCancelled()) {
+        resolveRun({ exitCode: null, signal: receivedSignal, spawnError: null });
+        return;
+      }
+      stderrTail = "";
+      child = null;
+      childPid = null;
+      terminationPromise = null;
+      activeInterruptHandler = () => { startTermination(); };
+      resolveRun({ fallbackToExec: true });
+    };
+
+    const handleServerMessage = (msg) => {
+      // JSON-RPC response to our client request
+      if (msg.id !== undefined && msg.method === undefined) {
+        const entry = pendingRpc.get(msg.id);
+        if (!entry) return;
+        pendingRpc.delete(msg.id);
+        clearTimeout(entry.timer);
+        if (msg.error) {
+          const message = typeof msg.error?.message === "string"
+            ? msg.error.message
+            : JSON.stringify(msg.error);
+          entry.reject(new Error(`app-server ${entry.method}: ${message}`));
+        } else {
+          entry.resolve(msg.result);
+        }
+        return;
+      }
+
+      // Server-initiated request (e.g., approval prompt in headless mode)
+      if (msg.id !== undefined && typeof msg.method === "string") {
+        const reply = buildServerRequestReply(msg.method);
+        try {
+          writeJsonRpc({ jsonrpc: "2.0", id: msg.id, ...reply });
+        } catch {
+          // ignore if closing
+        }
+        return;
+      }
+
+      // Server notification
+      if (typeof msg.method !== "string") return;
+      const { method, params } = msg;
+
+      if (method === "thread/started" && typeof params?.thread?.id === "string" && !sessionId) {
+        sessionId = params.thread.id;
+        journal.append({ type: "session.bound", sessionId });
+        persistRunningState();
+        rawOut(`[codex] session=${sessionId}`);
+        return;
+      }
+
+      if (method === "turn/started" && typeof params?.turn?.id === "string") {
+        activeTurnId = params.turn.id;
+        journal.append({ type: "turn.started", turnId: activeTurnId });
+        persistRunningState();
+        rawOut(`[codex] turn started`);
+        return;
+      }
+
+      if (method === "item/agentMessage/delta" && typeof params?.itemId === "string" && typeof params?.delta === "string") {
+        const prev = agentDeltaBuffers.get(params.itemId) ?? "";
+        if (prev.length < 256 * 1024) {
+          agentDeltaBuffers.set(params.itemId, prev + params.delta);
+        }
+        return;
+      }
+
+      if (method === "thread/tokenUsage/updated" && params?.tokenUsage?.total) {
+        usage = normalizeUsage(params.tokenUsage.total);
+        return;
+      }
+
+      if (method === "item/started" || method === "item/completed") {
+        const item = params?.item;
+        if (method === "item/completed" && item?.type === "agentMessage") {
+          const text = typeof item.text === "string" && item.text.length > 0
+            ? item.text
+            : (agentDeltaBuffers.get(item.id) ?? "");
+          agentDeltaBuffers.delete(item.id);
+          if (text) {
+            lastAgentMessage = text;
+            if (item.phase === "final_answer") {
+              lastFinalAnswer = text;
+            }
+          }
+          const enriched = { ...params, item: { ...item, text } };
+          const activity = normalizeAppServerNotification(method, enriched, { seenInitialUserMessage });
+          if (activity) journal.append(activity);
+          return;
+        }
+
+        const activity = normalizeAppServerNotification(method, params, { seenInitialUserMessage });
+        if (method === "item/completed" && item?.type === "userMessage") {
+          const isSteer = typeof item.clientId === "string" && item.clientId.startsWith("steer:");
+          if (!isSteer && !seenInitialUserMessage) {
+            seenInitialUserMessage = true;
+          }
+        }
+        if (activity) {
+          journal.append(activity);
+          if (activity.type === "error") {
+            lastReportedError = activity.message;
+          }
+          if (method === "item/started" && activity.kind === "command" && activity.command) {
+            rawOut(`[codex] running: ${safeString(activity.command, 120)}`);
+          } else if (method === "item/completed" && activity.kind === "file_change") {
+            rawOut(`[codex] updated files`);
+          }
+        }
+        return;
+      }
+
+      if (method === "error") {
+        const activity = normalizeAppServerNotification(method, params, { seenInitialUserMessage });
+        if (activity) {
+          journal.append(activity);
+          lastReportedError = activity.message;
+        }
+        return;
+      }
+
+      if (method === "turn/completed") {
+        if (appServerOutcome) return;
+        const turnStatus = typeof params?.turn?.status === "string" ? params.turn.status : "completed";
+        const turnError = typeof params?.turn?.error?.message === "string"
+          ? params.turn.error.message
+          : null;
+        if (turnStatus === "completed") {
+          turn.turnCompleted = true;
+          rawOut(usage
+            ? `[codex] turn completed (in=${usage.inputTokens} cached=${usage.cachedInputTokens} out=${usage.outputTokens})`
+            : `[codex] turn completed`);
+        } else if (turnStatus === "failed") {
+          turnFailedMessage = safeString(turnError ?? "turn failed", 300);
+          rawOut(`[codex] turn failed: ${turnFailedMessage}`);
+        } else if (turnStatus === "interrupted") {
+          rawOut(`[codex] turn interrupted`);
+        }
+        appServerOutcome = { turnStatus, turnError };
+        beginGracefulShutdown();
+      }
+    };
+
+    const framer = createJsonlFramer({
+      maxLineBytes: io.maxFrameBytes ?? rawOpts.maxFrameBytes ?? maxLineBytes,
+      onLine: (line) => {
+        if (done || appServerFrameTooLarge) return;
+        let msg;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          if (!initialized && opts.transport === "auto") {
+            void fallbackToExecIfAllowed("non-JSON output before app-server initialize");
+          }
+          return;
+        }
+        if (!msg || typeof msg !== "object" || Array.isArray(msg)) return;
+        if (!initialized && msg.id === undefined && msg.method === undefined && typeof msg.type === "string") {
+          void fallbackToExecIfAllowed("non-JSON-RPC output before app-server initialize");
+          return;
+        }
+        handleServerMessage(msg);
+      },
+      onOversizedFrame: () => {
+        if (appServerFrameTooLarge || done || appServerOutcome) return;
+        appServerFrameTooLarge = true;
+        turnFailedMessage = "Codex app-server frame exceeded maximum size limit";
+        rejectAllPending(new Error(turnFailedMessage));
+        beginGracefulShutdown();
+      },
+    });
+
+    const stderrDecoder = new StringDecoder("utf8");
+    appChild.stdout.on("data", (chunk) => {
+      try {
+        framer.push(chunk);
+      } catch (err) {
+        abortOnInternalError(err);
+      }
+    });
+    appChild.stderr.on("data", (chunk) => {
+      const text = stderrDecoder.write(chunk);
+      stderrTail += text;
+      if (stderrTail.length > MAX_STDERR_BYTES) {
+        stderrTail = stderrTail.slice(stderrTail.length - MAX_STDERR_BYTES);
+      }
+    });
+    appChild.stdin.on("error", (err) => {
+      if (err && (err.code === "EPIPE" || err.code === "ERR_STREAM_DESTROYED")) return;
+      if (!shuttingDownAppServer) safeWriteErr(`[codex-runner] stdin error: ${err.message}`);
+    });
+
+    const finishAppServer = (exitCode, signal, spawnError) => {
+      if (done) return;
+      if (canFallbackToExec() && spawnError?.code !== "ENOENT") {
+        void fallbackToExecIfAllowed(spawnError?.message ?? `app-server exited early (${exitCode})`);
+        return;
+      }
+      clearTimeout(shutdownTimer);
+      control.stop();
+      control.sweepPending();
+      rejectAllPending(new Error("app-server process exited"));
+      try {
+        framer.end();
+        stderrTail += stderrDecoder.end();
+      } catch (err) {
+        if (!internalError) internalError = err instanceof Error ? err : new Error(String(err));
+      }
+      done = true;
+      clearTimeout(shutdownTimer);
+      resolveRun({ exitCode, signal, spawnError });
+    };
+
+    appChild.on("error", (err) => finishAppServer(null, null, err));
+    appChild.on("close", (code, signal) => finishAppServer(code, signal, null));
+
+    const modeCfg = buildAppServerModeConfig(opts.mode);
+    const initTimeoutMs = io.appServerInitTimeoutMs ?? APP_SERVER_INIT_TIMEOUT_MS;
+
+    (async () => {
+      try {
+        await rpc("initialize", {
+          clientInfo: { name: "agy-codex-as-subagent", title: "Antigravity Codex Runner", version: "0.3.0-alpha" },
+          capabilities: { experimentalApi: false },
+        }, initTimeoutMs);
+        if (done || wasCancelled() || appServerFrameTooLarge) return;
+        initialized = true;
+        writeJsonRpc({ jsonrpc: "2.0", method: "initialized" });
+
+        let threadRes;
+        if (opts.action === "resume") {
+          threadRes = await rpc("thread/resume", {
+            threadId: opts.sessionId,
+            cwd: realCwd,
+            model: opts.model,
+            sandbox: modeCfg.sandbox,
+            approvalPolicy: modeCfg.approvalPolicy,
+            ...(modeCfg.approvalsReviewer ? { approvalsReviewer: modeCfg.approvalsReviewer } : {}),
+            excludeTurns: true,
+          }, 30_000);
+        } else {
+          threadRes = await rpc("thread/start", {
+            cwd: realCwd,
+            model: opts.model,
+            sandbox: modeCfg.sandbox,
+            approvalPolicy: modeCfg.approvalPolicy,
+            ...(modeCfg.approvalsReviewer ? { approvalsReviewer: modeCfg.approvalsReviewer } : {}),
+            ephemeral: false,
+          }, 30_000);
+        }
+        if (done || wasCancelled() || appServerFrameTooLarge) return;
+
+        const boundId = threadRes?.thread?.id ?? (opts.action === "resume" ? opts.sessionId : null);
+        if (typeof boundId === "string" && boundId && boundId !== sessionId) {
+          sessionId = boundId;
+          journal.append({ type: "session.bound", sessionId });
+          persistRunningState();
+          rawOut(`[codex] session=${sessionId}`);
+        } else if (sessionId && opts.action === "resume") {
+          journal.append({ type: "session.bound", sessionId });
+          persistRunningState();
+        }
+
+        const turnRes = await rpc("turn/start", {
+          threadId: sessionId,
+          cwd: realCwd,
+          model: opts.model,
+          effort: opts.effort,
+          approvalPolicy: modeCfg.approvalPolicy,
+          ...(modeCfg.approvalsReviewer ? { approvalsReviewer: modeCfg.approvalsReviewer } : {}),
+          input: [{ type: "text", text: promptBuffer ? promptBuffer.toString("utf8") : "" }],
+        }, 30_000);
+        if (done || appServerFrameTooLarge) return;
+
+        if (typeof turnRes?.turn?.id === "string" && turnRes.turn.id !== activeTurnId) {
+          activeTurnId = turnRes.turn.id;
+          persistRunningState();
+        }
+      } catch (err) {
+        if (done || wasCancelled() || appServerFrameTooLarge) return;
+        if (canFallbackToExec()) {
+          await fallbackToExecIfAllowed(err.message);
+          return;
+        }
+        turnFailedMessage = safeString(err.message, 300);
+        beginGracefulShutdown();
+      }
+    })();
+    control.start();
+  });
+
+  const finalize = async (exitCode, signal, spawnError = null) => {
+    if (finalized) return null;
+    finalized = true;
+
+    if (terminationPromise) {
+      try {
+        await terminationPromise;
+      } catch {
+        // ignore
+      }
+    }
+
+    const effectiveSignal = appServerOutcome ? null : (receivedSignal ?? signal ?? null);
+    const { turnCompleted } = turn;
+    const appServerRun = activeTransport === "app-server";
+    const terminalStatus = appServerOutcome?.turnStatus;
+    const interrupted = terminalStatus
+      ? terminalStatus === "interrupted"
+      : !appServerFrameTooLarge && (wasCancelled() || Boolean(effectiveSignal && !turnFailedMessage));
+    const execSucceeded =
+      !appServerRun &&
+      !internalError &&
+      !spawnError &&
+      !interrupted &&
+      turnCompleted &&
+      exitCode === 0;
+
+    const finalReplyText = lastFinalAnswer ?? lastAgentMessage;
+    let replyReady = false;
+    let replyError;
+    if (boundOutput) {
+      try {
+        try {
+          if (finalReplyText) {
+            fs.ftruncateSync(boundOutput.fd, 0);
+            fs.writeFileSync(boundOutput.fd, finalReplyText, "utf8");
+          }
+        } finally {
+          fs.closeSync(boundOutput.fd);
+        }
+        if (!isBoundOutput(opts.outputFile, boundOutput)) {
+          throw new Error(`App-server output file changed during the turn: ${opts.outputFile}`);
+        }
+        replyReady = terminalStatus === "completed" && Boolean(finalReplyText);
+      } catch (err) {
+        replyError = err.message;
+      }
+    } else if (execSucceeded) {
+      try {
+        if (isSymlinkPath(opts.outputFile)) {
+          throw new Error(`Refusing to read symbolic link output file: ${opts.outputFile}`);
+        }
+        if (fs.existsSync(opts.outputFile) && fs.statSync(opts.outputFile).size > 0) {
+          replyReady = true;
+        } else if (finalReplyText && finalReplyText.length > 0) {
+          fs.writeFileSync(opts.outputFile, finalReplyText, "utf8");
+          replyReady = true;
+        }
       } catch (err) {
         if (!internalError) {
           internalError = err instanceof Error ? err : new Error(String(err));
         }
       }
-
-      const effectiveSignal = signal ?? receivedSignal ?? null;
-      const { turnCompleted } = turn;
-      const succeeded =
-        !internalError &&
-        !spawnError &&
-        exitCode === 0 &&
-        effectiveSignal === null &&
-        turnCompleted === true;
-
-      let replyReady = false;
-      if (succeeded) {
-        try {
-          if (isSymlinkPath(opts.outputFile)) {
-            throw new Error(`Refusing to read symbolic link output file: ${opts.outputFile}`);
-          }
-          if (fs.existsSync(opts.outputFile) && fs.statSync(opts.outputFile).size > 0) {
-            replyReady = true;
-          } else if (lastAgentMessage && lastAgentMessage.length > 0) {
-            fs.writeFileSync(opts.outputFile, lastAgentMessage, "utf8");
-            replyReady = true;
-          }
-        } catch (err) {
-          if (!internalError) {
-            internalError = err instanceof Error ? err : new Error(String(err));
-          }
-        }
-      }
-
-      let status;
-      if (!internalError && succeeded && replyReady) {
-        status = "completed";
-      } else if (effectiveSignal) {
-        status = "interrupted";
-      } else {
-        status = "failed";
-      }
-
-      const runnerExitCode = status === "completed" ? 0 : exitCode && exitCode !== 0 ? exitCode : 1;
-
-      const trimmedStderr = stderrTail.trim();
-      if (trimmedStderr && status !== "completed") {
-        safeWriteErr(trimmedStderr);
-      }
-      if (spawnError) {
-        safeWriteErr(`[codex-runner] spawn error: ${spawnError.message}`);
-      }
-      if (turnFailedMessage && status !== "completed") {
-        safeWriteErr(`[codex-runner] ${turnFailedMessage}`);
-      }
-      if (succeeded && !replyReady && !internalError) {
-        safeWriteErr(`[codex-runner] turn completed but no reply output was produced.`);
-      }
-
-      const stateError = internalError?.message ?? turnFailedMessage ?? spawnError?.message;
-      let error = stateError ?? null;
-      if (error === null && status !== "completed") {
-        error = lastReportedError ?? (utf8Preview(trimmedStderr, 8 * 1024) || null);
-        if (error === null) {
-          if (effectiveSignal) {
-            error = `Codex was interrupted by ${effectiveSignal}.`;
-          } else if (exitCode !== 0) {
-            error = `Codex exited with code ${exitCode}.`;
-          } else if (!turnCompleted) {
-            error = "Codex exited without reporting turn.completed.";
-          } else if (!replyReady) {
-            error = "Codex completed the turn without producing a reply.";
-          }
-        }
-      }
-      const durationMs = Math.round(performance.now() - startTime);
-      const outcome = {
-        status,
-        exitCode: exitCode ?? null,
-        signal: effectiveSignal,
-        turnCompleted,
-        replyReady,
-      };
-      Object.assign(turn, { ...outcome, finishedAt: new Date().toISOString(), durationMs, usage, error });
-      journal.append({
-        type: "run.finished",
-        ...outcome,
-        sessionId,
-        outputFile: opts.outputFile,
-        durationMs,
-        usage,
-        error,
-      });
-      journal.close();
-
-      let finalPersistError = null;
+    } else if (!appServerRun && interrupted && finalReplyText) {
       try {
-        persistState({
-          ...outcome,
-          activeRun: null,
-          ...(stateError === undefined ? {} : { error: stateError }),
-        });
-      } catch (err) {
-        finalPersistError = err;
-        safeWriteErr(`[codex-runner] failed to persist final state: ${err.message}`);
-      } finally {
-        lock?.release();
-      }
-
-      if (internalError || finalPersistError) {
-        reject(internalError ?? finalPersistError);
-        return;
-      }
-
-      const emitFooter = (line) => {
-        try {
-          rawOut(line);
-        } catch {
-          // ignore
+        if (!isSymlinkPath(opts.outputFile) && !fs.existsSync(opts.outputFile)) {
+          fs.writeFileSync(opts.outputFile, finalReplyText, "utf8");
         }
-      };
-
-      emitFooter("--- CODEX_RUNNER_RESULT ---");
-      emitFooter(`STATUS=${status}`);
-      emitFooter(`EXIT_CODE=${exitCode ?? "null"}`);
-      emitFooter(`SIGNAL=${effectiveSignal ?? "none"}`);
-      emitFooter(`TURN_COMPLETED=${turnCompleted}`);
-      emitFooter(`REPLY_READY=${replyReady}`);
-      emitFooter(`ACTION=${opts.action}`);
-      emitFooter(`MODE=${opts.mode}`);
-      emitFooter(`MODEL=${opts.model}`);
-      emitFooter(`EFFORT=${opts.effort}`);
-      emitFooter(`CWD=${opts.cwd}`);
-      emitFooter(`SESSION_ID=${sessionId ?? ""}`);
-      emitFooter(`OUTPUT_FILE=${opts.outputFile}`);
-      emitFooter(`RUN_ID=${runId}`);
-      emitFooter(`EVENTS_FILE=${opts.eventsFile}`);
-      if (opts.stateFile) {
-        emitFooter(`STATE_FILE=${opts.stateFile}`);
+      } catch {
+        // best-effort partial output on interrupt
       }
-      emitFooter("--- END_CODEX_RUNNER_RESULT ---");
-
-      resolve({
-        status,
-        exitCode,
-        runnerExitCode,
-        signal: effectiveSignal,
-        turnCompleted,
-        replyReady,
-        sessionId,
-        runId,
-        eventsFile: opts.eventsFile,
-        outputFile: opts.outputFile,
-        stateFile: opts.stateFile,
-      });
-    };
-
-    if (!child) {
-      void finalize(null, null);
-      return;
     }
 
-    child.on("error", (err) => {
-      void finalize(null, null, err);
-    });
+    let status;
+    if (terminalStatus === "completed" || (execSucceeded && replyReady)) {
+      status = "completed";
+    } else if (interrupted) {
+      status = "interrupted";
+    } else {
+      status = "failed";
+    }
 
-    child.on("close", (code, signal) => {
-      void finalize(code, signal, null);
+    const reportedExitCode = status === "completed" ? 0 : exitCode;
+    const runnerExitCode = status === "completed" ? 0 : reportedExitCode && reportedExitCode !== 0 ? reportedExitCode : 1;
+
+    const trimmedStderr = stderrTail.trim();
+    if (trimmedStderr && status !== "completed") {
+      safeWriteErr(trimmedStderr);
+    }
+    if (spawnError) {
+      safeWriteErr(`[codex-runner] spawn error: ${spawnError.message}`);
+    }
+    if (turnFailedMessage && status !== "completed") {
+      safeWriteErr(`[codex-runner] ${turnFailedMessage}`);
+    }
+    if (replyError) {
+      safeWriteErr(`[codex-runner] ${replyError}`);
+    } else if ((status === "completed" || execSucceeded) && !replyReady && !internalError) {
+      safeWriteErr(`[codex-runner] turn completed but no reply output was produced.`);
+    }
+
+    const stateError = internalError?.message ?? turnFailedMessage ?? spawnError?.message ?? replyError;
+    let error = stateError ?? null;
+    if (error === null && status !== "completed") {
+      error = lastReportedError ?? (utf8Preview(trimmedStderr, 8 * 1024) || null);
+      if (error === null) {
+        if (terminalStatus === "interrupted" || externalInterruptRequested) {
+          error = "Interrupted by user.";
+        } else if (effectiveSignal) {
+          error = `Codex was interrupted by ${effectiveSignal}.`;
+        } else if (reportedExitCode !== 0 && reportedExitCode !== null) {
+          error = `Codex exited with code ${reportedExitCode}.`;
+        } else if (!turnCompleted) {
+          error = "Codex exited without reporting turn.completed.";
+        } else if (!replyReady) {
+          error = "Codex completed the turn without producing a reply.";
+        }
+      }
+    }
+    const durationMs = Math.round(performance.now() - startTime);
+    const outcome = {
+      status,
+      exitCode: reportedExitCode ?? null,
+      signal: effectiveSignal,
+      turnCompleted,
+      replyReady,
+    };
+    Object.assign(turn, {
+      ...outcome,
+      transport: activeTransport,
+      finishedAt: new Date().toISOString(),
+      durationMs,
+      usage,
+      error,
     });
-  });
+    journal.append({
+      type: "run.finished",
+      ...outcome,
+      transport: activeTransport,
+      sessionId,
+      outputFile: opts.outputFile,
+      durationMs,
+      usage,
+      error,
+    });
+    journal.close();
+
+    let finalPersistError = null;
+    try {
+      persistState({
+        ...outcome,
+        activeRun: null,
+        ...(stateError === undefined ? {} : { error: stateError }),
+      });
+    } catch (err) {
+      finalPersistError = err;
+      safeWriteErr(`[codex-runner] failed to persist final state: ${err.message}`);
+    } finally {
+      process.off("SIGINT", onParentSignal);
+      process.off("SIGTERM", onParentSignal);
+      lock?.release();
+    }
+
+    if (internalError || finalPersistError) {
+      throw internalError ?? finalPersistError;
+    }
+
+    if (status === "completed" && sessionId && opts.stateFile && !io.disableQueueDispatch && threadIsSafe()) {
+      await dispatchNextQueuedTurn({ ...opts, cwd: realCwd }, runId, threadIsSafe, trustOptions, safeWriteErr);
+    }
+
+    const emitFooter = (line) => {
+      try {
+        rawOut(line);
+      } catch {
+        // ignore
+      }
+    };
+
+    emitFooter("--- CODEX_RUNNER_RESULT ---");
+    emitFooter(`STATUS=${status}`);
+    emitFooter(`EXIT_CODE=${reportedExitCode ?? "null"}`);
+    emitFooter(`SIGNAL=${effectiveSignal ?? "none"}`);
+    emitFooter(`TURN_COMPLETED=${turnCompleted}`);
+    emitFooter(`REPLY_READY=${replyReady}`);
+    emitFooter(`ACTION=${opts.action}`);
+    emitFooter(`TRANSPORT=${activeTransport}`);
+    emitFooter(`MODE=${opts.mode}`);
+    emitFooter(`MODEL=${opts.model}`);
+    emitFooter(`EFFORT=${opts.effort}`);
+    emitFooter(`CWD=${opts.cwd}`);
+    emitFooter(`SESSION_ID=${sessionId ?? ""}`);
+    emitFooter(`OUTPUT_FILE=${opts.outputFile}`);
+    emitFooter(`RUN_ID=${runId}`);
+    emitFooter(`EVENTS_FILE=${opts.eventsFile}`);
+    if (opts.stateFile) {
+      emitFooter(`STATE_FILE=${opts.stateFile}`);
+    }
+    emitFooter("--- END_CODEX_RUNNER_RESULT ---");
+
+    return {
+      status,
+      exitCode: reportedExitCode,
+      runnerExitCode,
+      signal: effectiveSignal,
+      turnCompleted,
+      replyReady,
+      sessionId,
+      runId,
+      transport: activeTransport,
+      eventsFile: opts.eventsFile,
+      outputFile: opts.outputFile,
+      stateFile: opts.stateFile,
+    };
+  };
+
+  if (internalError || !resolvedCmd) {
+    return await finalize(null, null, null);
+  }
+
+  let runResult;
+  if (activeTransport === "app-server") {
+    runResult = await runAppServerTransport();
+    if (runResult.fallbackToExec && !wasCancelled()) {
+      try {
+        const output = boundOutput;
+        boundOutput = null;
+        fs.closeSync(output.fd);
+        if (!isBoundOutput(opts.outputFile, output)) {
+          throw new Error(`App-server output file changed before fallback: ${opts.outputFile}`);
+        }
+        fs.unlinkSync(opts.outputFile);
+        runResult = await runExecTransport();
+      } catch (err) {
+        internalError = err;
+      }
+    }
+  } else {
+    runResult = await runExecTransport();
+  }
+  return await finalize(runResult.exitCode, runResult.signal, runResult.spawnError);
 }
 
 function printUsage() {
@@ -1830,7 +3078,7 @@ function printUsage() {
       "  --mode <mode>                      Sandbox/approval mode: read-only (default) | auto-review | workspace-write | danger-full-access (review forces read-only)",
       "  --session <uuid>                   Session UUID for resume (optional if stored in --state-file)",
       "  --prompt-file <path>               UTF-8 prompt file piped via stdin (mutually exclusive with --review-target)",
-      "  --prompt-source <source>          Parent or side pane prompt origin: parent (default) | panel_user",
+      "  --prompt-source <source>           Parent or side pane prompt origin: parent (default) | panel_user",
       "  --output-file <path>               Output file for final message (-o)",
       "  --events-file <path>               JSONL event journal (defaults to a sibling of --output-file)",
       "  --state-file <path>                Durable JSON state file storing sessionId/cwd/mode/model/effort",
@@ -1838,6 +3086,7 @@ function printUsage() {
       "  --model <model>                    Model override (default: gpt-6.2-sol)",
       "  --effort <level>                   Reasoning effort: low|medium|high|xhigh|max|ultra (default: high)",
       "  --review-target <target>           Review target: uncommitted | base:<branch> | commit:<sha>",
+      "  --transport <mode>                 Runner transport: auto (default, app-server with exec fallback) | app-server | exec",
       "  --skip-git-repo-check              Pass --skip-git-repo-check through to codex",
       "  --codex-bin <path>                 Explicit Codex executable/script override",
       "",
