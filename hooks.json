@@ -1,0 +1,12 @@
+{
+  "codex-subagent-roster": {
+    "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./hooks/roster.mjs",
+        "timeout": 5
+      }
+    ]
+  }
+}
